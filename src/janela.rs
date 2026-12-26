@@ -8,6 +8,15 @@ use crate::simulador::Botao;
 use crate::tinta;
 use crate::VERSAO;
 
+#[cfg(unix)]
+const AJUDA_DOS_EFEITOS: &str = "Os marcados aparecem na aba Apresentar, no ícone da barra e nos atalhos.";
+#[cfg(windows)]
+const AJUDA_DOS_EFEITOS: &str = "Os marcados aparecem na aba Apresentar, no ícone perto do relógio e nos atalhos.";
+#[cfg(unix)]
+const AJUDA_DE_FECHAR: &str = "O aplicativo continua atendendo o passador. Abra de novo pelo ícone na barra ou pelo menu.";
+#[cfg(windows)]
+const AJUDA_DE_FECHAR: &str = "O aplicativo continua atendendo o passador. Abra de novo pelo ícone perto do relógio.";
+
 const FUNDO: u32 = opaca(0xF6F6F8);
 const CARTAO: u32 = opaca(0xFFFFFF);
 const BORDA: u32 = opaca(0xDCDCE2);
@@ -515,7 +524,7 @@ impl Janela {
         if escolhido == Some(CAIXA) {
             self.chave(p, "Contorno da caixa", "", c.contorno, Acao::Contorno);
         }
-        self.titulo(p, "Efeitos de tela", "Os marcados aparecem na aba Apresentar, no ícone da barra e nos atalhos.");
+        self.titulo(p, "Efeitos de tela", AJUDA_DOS_EFEITOS);
         for a in APOIOS {
             let texto = match a {
                 Apoio::Marcar => "Grifa por cima do slide e fica até limpar",
@@ -541,7 +550,7 @@ impl Janela {
         self.barra(p, "Velocidade do ponteiro", Medida::Velocidade, "");
         self.chave(p, "Não esquecer o receptor", "Avisa se o passador ficar 20 segundos desligado e o receptor continuar no computador", v.config.antiperda, Acao::Antiperda);
         self.chave(p, "Abrir junto com o computador", "Fica em segundo plano", v.autostart, Acao::Autostart);
-        let r = self.linha(p, "Fechar a janela não encerra", "O aplicativo continua atendendo o passador. Abra de novo pelo ícone na barra ou pelo menu.", 100.0);
+        let r = self.linha(p, "Fechar a janela não encerra", AJUDA_DE_FECHAR, 100.0);
         self.botao(p, ret(r.x, r.y + r.h / 2.0 - 17.0, r.w, 34.0), "Encerrar", Acao::Encerrar, false);
         self.titulo(p, "Botões do H100", "");
         for (titulo, texto) in BOTOES {

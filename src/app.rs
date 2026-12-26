@@ -7,20 +7,19 @@ use crate::desenho::{opaca, ret, Fontes, Imagem, Lado, Ret, Tela};
 use crate::janela::{Acao, Janela, Tecla, Visao};
 use crate::palco::{self, Cena, Desenhado};
 use crate::simulador::Simulador;
-use crate::sistema::{self, Memoria};
 use crate::tinta::{ponta, Pedaco, Ponto, Riscos, Viva};
 use crate::usb::{self, Porta};
-use crate::wayland::{Arg, Conexao, Evento, Id, Tipo, DISPLAY};
-use crate::{instalar, APP_ID};
-use std::io::{self, BufRead, BufReader, Read, Write};
-use std::os::fd::AsRawFd;
-use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use crate::instalar;
+use so::{Id, Parte, ParteDoMonitor, Sistema};
+use std::io;
 use std::time::{Duration, Instant};
-use std::{env, fs};
 
-use Arg::{F, I, S, U};
+pub use so::{avisar_aberto, rodar};
+
+/// O que muda de um sistema para o outro: janelas, mouse, teclado e foto da tela.
+#[cfg_attr(unix, path = "app/linux.rs")]
+#[cfg_attr(windows, path = "app/windows.rs")]
+mod so;
 
 pub const FUNCOES: [&str; 14] = [
     "proximo", "anterior", "iniciar", "sair", "preta", "tempo", "testar", "encerrar",
@@ -28,11 +27,25 @@ pub const FUNCOES: [&str; 14] = [
 ];
 /// Movimentos do ponteiro que soltam um efeito fixo.
 const MOVEU: u32 = 10;
-const BOTAO_ESQUERDO: u32 = 272;
-const BOTAO_DIREITO: u32 = 273;
-const BOTAO_DO_MEIO: u32 = 274;
 /// Um borrão menor que isto foi um clique sem querer.
 const MENOR_BORRAO: f32 = 8.0;
+
+#[derive(Clone, Copy, PartialEq)]
+enum BotaoDoMouse {
+    Esquerdo,
+    Direito,
+    Meio,
+    Outro,
+}
+
+/// O desenho do ponteiro.
+#[derive(Clone, Copy, PartialEq)]
+enum Forma {
+    Nenhuma,
+    Seta,
+    Mao,
+    Cruz,
+}
 
 fn ms(n: u64) -> Duration {
     Duration::from_millis(n)
@@ -79,54 +92,6 @@ impl Pedido {
     }
 }
 
-fn caminho_do_soquete() -> PathBuf {
-    let tela = env::var("WAYLAND_DISPLAY").unwrap_or("wayland-0".into()).replace('/', "_");
-    let pasta = env::var_os("XDG_RUNTIME_DIR").unwrap_or("/tmp".into());
-    PathBuf::from(pasta).join(format!("h100-apresentador-{tela}.sock"))
-}
-
-/// Passa o pedido para o programa já aberto. Falso se não houver um.
-pub fn avisar_aberto(p: &Pedido) -> bool {
-    let Ok(mut s) = UnixStream::connect(caminho_do_soquete()) else { return false };
-    let _ = s.set_read_timeout(Some(ms(2000)));
-    let mut resposta = String::new();
-    s.write_all(p.em_linha().as_bytes()).is_ok() && {
-        let _ = s.read_to_string(&mut resposta);
-        true
-    }
-}
-
-pub fn rodar(p: Pedido) -> io::Result<()> {
-    if avisar_aberto(&p) || p.fazer.as_deref() == Some("encerrar") {
-        return Ok(());
-    }
-    let caminho = caminho_do_soquete();
-    let _ = fs::remove_file(&caminho); // sobrou de um programa que não existe mais
-    let ouvido = UnixListener::bind(&caminho)?;
-    ouvido.set_nonblocking(true)?;
-    let mut app = App::novo(ouvido)?;
-    app.atender(p);
-    let fim = app.laco();
-    let _ = fs::remove_file(caminho);
-    if app.salvar_em.is_some() {
-        app.config.salvar()?;
-    }
-    fim
-}
-
-// Superfícies
-
-/// Uma imagem que o compositor pode estar usando.
-struct Quadro {
-    id: Id,
-    memoria: Memoria,
-    w: usize,
-    h: usize,
-    livre: bool,
-    /// O que está desenhado nela.
-    tem: Option<Desenhado>,
-}
-
 enum Papel {
     Janela,
     Efeito {
@@ -142,41 +107,21 @@ enum Papel {
 struct Superficie {
     id: Id,
     papel: Papel,
-    /// Objetos ligados a ela, na ordem de destruir, com o código do pedido de destruição.
-    partes: Vec<(Id, u16)>,
-    janelinha: Option<Id>,
+    parte: Parte,
     w: i32,
     h: i32,
     /// Escala da tela, em 120 avos.
     escala: u32,
-    quadros: Vec<Quadro>,
     pronta: bool,
     suja: bool,
-    /// O compositor avisa por aqui quando vale desenhar de novo.
-    espera: Option<Id>,
     mostrado: Option<Desenhado>,
-}
-
-#[derive(Default)]
-struct Globais {
-    compositor: Id,
-    shm: Id,
-    assento: Id,
-    wm: Id,
-    camadas: Id,
-    copiador: Id,
-    teclados: Id,
-    janelinhas: Id,
-    escalas: Id,
-    cursores: Id,
 }
 
 struct Monitor {
     id: Id,
-    nome: u32,
-    escala: i32,
-    /// Giro da tela, de 0 a 7, como no Wayland.
-    giro: u32,
+    /// Escala da tela, em 120 avos.
+    escala: u32,
+    parte: ParteDoMonitor,
     riscos: Riscos,
 }
 
@@ -199,33 +144,13 @@ struct Caneta {
     ultimo: Ponto,
 }
 
-/// Uma foto da tela a caminho.
-struct Copia {
-    id: Id,
-    monitor: Id,
-    buffer: Id,
-    memoria: Option<Memoria>,
-    formato: u32,
-    w: usize,
-    h: usize,
-    passo: usize,
-    invertida: bool,
-    pronta: Option<Option<Imagem>>,
-}
-
 pub struct App {
-    wl: Conexao,
-    g: Globais,
-    versao_copia: u32,
+    so: Sistema,
     monitores: Vec<Monitor>,
     superficies: Vec<Superficie>,
     fontes: Fontes,
-    ponteiro: Id,
-    cursor: Id,
-    teclado: Id,
-    /// Superfície debaixo do mouse e o número do último evento de entrada.
+    /// Superfície debaixo do mouse.
     mouse_em: Id,
-    entrada: u32,
     janela_com_foco: bool,
     shift: bool,
 
@@ -236,8 +161,7 @@ pub struct App {
     simulador: Option<Simulador>,
     porta: Option<Porta>,
     erro_usb: bool,
-    ouvido: UnixListener,
-    /// None sem D-Bus na sessão: o aplicativo funciona igual, só que sem ícone.
+    /// None se a sessão não tiver onde pôr o ícone: o aplicativo funciona igual.
     bandeja: Option<Bandeja>,
 
     cena: Option<Cena>,
@@ -251,9 +175,6 @@ pub struct App {
     fim_da_pausa: Option<Instant>,
     pausa_tocou: bool,
     passos: u32,
-    copias: Vec<Copia>,
-    /// Teclados virtuais à espera de o compositor ler a tecla.
-    teclas_indo: Vec<(Id, Id)>,
     recado: Option<(String, Instant)>,
     foto_em: Option<Instant>,
     teste_ate: Option<Instant>,
@@ -261,124 +182,61 @@ pub struct App {
     salvar_em: Option<Instant>,
     passo_em: Instant,
     procurar_em: Instant,
-    inicio: Instant,
     sair: bool,
 }
 
 impl App {
-    fn novo(ouvido: UnixListener) -> io::Result<Self> {
-        let wl = Conexao::abrir().map_err(|e| {
-            io::Error::new(e.kind(), format!("não achei uma sessão Wayland aberta ({e})"))
-        })?;
-        let config = Config::carregar();
+    fn com(so: Sistema, bandeja: Option<Bandeja>) -> Self {
         let agora = Instant::now();
         let mut app = App {
-            wl, g: Globais::default(), versao_copia: 1, monitores: vec![], superficies: vec![],
-            fontes: Fontes::novas(), ponteiro: 0, cursor: 0, teclado: 0, mouse_em: 0, entrada: 0,
+            so, monitores: vec![], superficies: vec![], fontes: Fontes::novas(), mouse_em: 0,
             janela_com_foco: false, shift: false, janela: Janela::default(),
-            visao: Visao::default(), config, controle: Controle::default(), simulador: None,
-            porta: None, erro_usb: false, ouvido, bandeja: Bandeja::abrir().ok(), cena: None,
-            caneta: None, apertado: false, onda_em: None, dica: None, fim_da_pausa: None, pausa_tocou: false, passos: 0, copias: vec![],
-            teclas_indo: vec![], recado: None, foto_em: None, teste_ate: None, tecla_em: None,
-            salvar_em: None, passo_em: agora, procurar_em: agora, inicio: agora, sair: false,
+            visao: Visao::default(), config: Config::carregar(), controle: Controle::default(),
+            simulador: None, porta: None, erro_usb: false, bandeja, cena: None, caneta: None,
+            apertado: false, onda_em: None, dica: None, fim_da_pausa: None, pausa_tocou: false,
+            passos: 0, recado: None, foto_em: None, teste_ate: None, tecla_em: None,
+            salvar_em: None, passo_em: agora, procurar_em: agora, sair: false,
         };
         app.ajustar_controle();
-        let registro = app.wl.novo(Tipo::Registro);
-        app.wl.pedir(DISPLAY, 1, &[U(registro)])?;
-        app.ida_e_volta()?;
-        if app.g.compositor == 0 || app.g.shm == 0 || app.g.wm == 0 {
-            return Err(io::Error::other("este ambiente gráfico não tem o básico do Wayland"));
-        }
-        app.ida_e_volta()?; // detalhes dos monitores, do mouse e do teclado
-        Ok(app)
+        app
     }
 
-    /// Espera o compositor terminar o que já foi pedido.
-    fn ida_e_volta(&mut self) -> io::Result<()> {
-        let id = self.wl.novo(Tipo::Resposta);
-        self.wl.pedir(DISPLAY, 0, &[U(id)])?;
-        self.wl.enviar()?;
-        loop {
-            while let Some(e) = self.wl.proximo_evento()? {
-                if e.de == id {
-                    return Ok(());
-                }
-                self.evento(e)?;
-            }
-            sistema::esperar(&[self.wl.fd()], 5000)?;
-            self.wl.receber()?;
-        }
+    /// Tudo o que se faz entre uma espera e outra.
+    fn volta(&mut self) -> io::Result<()> {
+        let agora = Instant::now();
+        self.horarios(agora)?;
+        self.avisos(agora)?;
+        self.riscar(agora);
+        self.animar(agora);
+        self.aplicar(agora)?;
+        self.atualizar_visao(agora);
+        self.pintar()
     }
 
-    fn laco(&mut self) -> io::Result<()> {
-        while !self.sair {
-            let agora = Instant::now();
-            self.horarios(agora)?;
-            self.avisos(agora)?;
-            self.riscar(agora);
-            self.animar(agora);
-            self.aplicar(agora)?;
-            self.atualizar_visao(agora);
-            self.pintar()?;
-            self.wl.enviar()?;
-
-            let proximo = [
-                Some(self.passo_em), Some(self.procurar_em), self.foto_em, self.teste_ate,
-                self.salvar_em, self.tecla_em.map(|t| t.1), self.recado.as_ref().map(|r| r.1),
-                self.dica.as_ref().map(|d| d.1), self.proximo_segundo(agora),
-            ];
-            let fim_do_aviso = self.superficies.iter().filter_map(|s| match s.papel {
-                Papel::Aviso { fim, .. } => Some(fim),
-                _ => None,
-            });
-            let ate = proximo.into_iter().flatten().chain(fim_do_aviso).min().unwrap();
-            let falta = ate.saturating_duration_since(Instant::now()).as_millis() as i32 + 1;
-            // O sistema pula os que valem -1.
-            let fds = [
-                self.wl.fd(), self.ouvido.as_raw_fd(), self.porta.as_ref().map_or(-1, |p| p.fd()),
-                self.bandeja.as_ref().map_or(-1, |b| b.fd()),
-            ];
-            let prontos = sistema::esperar(&fds, falta)?;
-            if prontos[2] {
-                self.ler_aparelho();
-            }
-            if prontos[1] {
-                self.ouvir();
-            }
-            if prontos[3] {
-                self.ler_bandeja();
-            }
-            if prontos[0] {
-                self.wl.receber()?;
-                while let Some(e) = self.wl.proximo_evento()? {
-                    self.evento(e)?;
-                }
-            }
-        }
-        Ok(())
+    /// Quanto dá para esperar até a próxima coisa com hora marcada, em milésimos.
+    fn folga(&self) -> i32 {
+        let proximo = [
+            Some(self.passo_em), Some(self.procurar_em), self.foto_em, self.teste_ate,
+            self.salvar_em, self.tecla_em.map(|t| t.1), self.recado.as_ref().map(|r| r.1),
+            self.dica.as_ref().map(|d| d.1), self.proximo_segundo(Instant::now()),
+        ];
+        let fim_do_aviso = self.superficies.iter().filter_map(|s| match s.papel {
+            Papel::Aviso { fim, .. } => Some(fim),
+            _ => None,
+        });
+        let ate = proximo.into_iter().flatten().chain(fim_do_aviso).min().unwrap();
+        ate.saturating_duration_since(Instant::now()).as_millis() as i32 + 1
     }
 
-    fn ouvir(&mut self) {
-        while let Ok((s, _)) = self.ouvido.accept() {
-            let _ = s.set_nonblocking(false);
-            let _ = s.set_read_timeout(Some(ms(300)));
-            let mut linha = String::new();
-            if BufReader::new((&s).take(200)).read_line(&mut linha).is_err() {
-                continue;
-            }
-            let args: Vec<_> = linha.split_whitespace().collect();
-            if let Some(p) = Pedido::ler(&args) {
-                self.atender(p);
-                let _ = (&s).write_all(b"ok\n");
-            }
-        }
+    fn salvar_se_mudou(&self) -> io::Result<()> {
+        if self.salvar_em.is_some() { self.config.salvar() } else { Ok(()) }
     }
 
     fn ler_bandeja(&mut self) {
         let pedidos = match self.bandeja.as_mut().map(Bandeja::atender) {
             Some(Ok(p)) => p,
             Some(Err(_)) => {
-                self.bandeja = None; // o D-Bus fechou
+                self.bandeja = None; // a barra ou o D-Bus fechou
                 return;
             }
             None => return,
@@ -415,7 +273,7 @@ impl App {
             },
             None if !p.fundo => {
                 // Uma janela nova recebe o foco; uma já aberta poderia ficar escondida.
-                if !self.janela_com_foco {
+                if !self.janela_com_foco && !self.trazer_janela() {
                     self.fechar_janela();
                     if let Err(e) = self.abrir_janela() {
                         eprintln!("h100: {e}");
@@ -463,7 +321,7 @@ impl App {
         if venceu(self.foto_em) {
             // Antes da foto, a tela precisa ter saído com o que está no palco agora.
             let falta = |s: &Superficie| matches!(s.papel, Papel::Efeito { .. })
-                && (!s.pronta || s.suja || s.espera.is_some());
+                && (!s.pronta || s.suja || s.parte.esperando());
             if self.superficies.iter().any(falta) {
                 self.foto_em = Some(agora + ms(15));
             } else {
@@ -486,7 +344,7 @@ impl App {
         if self.porta.is_some() {
             return;
         }
-        let achado = usb::procurar(Path::new("/sys/class/hidraw"));
+        let achado = usb::achar();
         self.controle.receptor_presente(achado.is_some());
         self.erro_usb = false;
         if let Some((caminho, formato)) = achado {
@@ -603,7 +461,7 @@ impl App {
             }
             return;
         }
-        if self.g.camadas == 0 {
+        if !self.mostra_efeitos() {
             return self.recado("Este ambiente gráfico não permite mostrar os efeitos");
         }
         self.controle.alternar_apoio(a);
@@ -652,25 +510,13 @@ impl App {
                 None => "Nenhum efeito do ponteiro marcado".into(),
             })
         } else if self.erro_usb {
-            ("Sem permissão para usar o receptor", match instalar::appimage() {
-                Some(_) => "No terminal, rode este AppImage com --liberar e reconecte o receptor",
-                None => "Rode h100-apresentador --instalar e reconecte o receptor",
-            }.into())
+            (instalar::RECEPTOR_FECHADO, instalar::ajuda_do_receptor().into())
         } else if c.receptor {
             ("Passador desligado", "Ligue a chave na lateral do aparelho".into())
         } else {
             ("Receptor não encontrado", "Encaixe o receptor H100 na porta USB".into())
         };
-        let mut faltas = vec![];
-        if self.g.camadas == 0 {
-            faltas.push("mostrar os efeitos");
-        }
-        if self.g.teclados == 0 {
-            faltas.push("enviar teclas");
-        }
-        if self.g.camadas != 0 && self.g.copiador == 0 {
-            faltas.push("usar a lupa e o desfoque");
-        }
+        let faltas = self.faltas();
         let marcados = APOIOS.into_iter().filter(|a| self.config.apoios & a.bit() != 0);
         let riscado = self.monitores.iter().any(|m| m.riscos.ficam() || !m.riscos.quadro.vazia());
         let estado = Estado {
@@ -705,7 +551,7 @@ impl App {
             alarme: c.alarme_ligado(),
             segundos: c.segundos_restantes(agora),
             // Só olha o disco quando a janela está aberta.
-            autostart: self.janela_aberta().is_some() && instalar::autostart().exists(),
+            autostart: self.janela_aberta().is_some() && instalar::autostart_ligado(),
         };
         if v != self.visao {
             self.visao = v;
@@ -721,22 +567,6 @@ impl App {
         if let Some(s) = self.janela_aberta() {
             s.suja = true;
         }
-    }
-
-    fn abrir_janela(&mut self) -> io::Result<()> {
-        let s = self.superficie(Papel::Janela, 120)?;
-        let xdg = self.wl.novo(Tipo::XdgSuperficie);
-        self.wl.pedir(self.g.wm, 2, &[U(xdg), U(s)])?;
-        let top = self.wl.novo(Tipo::Toplevel);
-        self.wl.pedir(xdg, 1, &[U(top)])?;
-        self.wl.pedir(top, 2, &[S("Apresentador H100")])?;
-        self.wl.pedir(top, 3, &[S(APP_ID)])?;
-        self.wl.pedir(top, 8, &[I(420), I(420)])?;
-        self.wl.pedir(s, 6, &[])?;
-        let sup = self.superficies.last_mut().unwrap();
-        sup.partes.splice(0..0, [(top, 0), (xdg, 0)]);
-        (sup.w, sup.h) = (592, 800);
-        Ok(())
     }
 
     fn fechar_janela(&mut self) {
@@ -773,7 +603,7 @@ impl App {
             Acao::Cursor => self.mudar(|c| c.cursor = !c.cursor),
             Acao::Antiperda => self.mudar(|c| c.antiperda = !c.antiperda),
             Acao::Autostart => {
-                if let Err(e) = instalar::mudar_autostart(!instalar::autostart().exists()) {
+                if let Err(e) = instalar::mudar_autostart(!instalar::autostart_ligado()) {
                     self.recado(&format!("Não consegui mudar: {e}"));
                 }
             }
@@ -799,7 +629,7 @@ impl App {
             preta: c.preta,
             fixo: c.fixo,
             fica: self.monitores.iter().any(|m| m.riscos.ficam() || !m.riscos.vivas.is_empty()),
-            na_foto: self.foto_em.is_some() || !self.copias.is_empty(),
+            na_foto: self.foto_em.is_some() || self.fotos_indo(),
             config: self.config.clone(),
         };
         if self.cena.as_ref() == Some(&nova) {
@@ -816,7 +646,7 @@ impl App {
             self.pausa_tocou = false;
             self.fim_da_pausa = Some(agora + Duration::from_secs(self.config.pausa as u64 * 60));
         }
-        if self.g.camadas == 0 || !(nova.fica || nova.segura_o_mouse()) {
+        if !self.mostra_efeitos() || !(nova.fica || nova.segura_o_mouse()) {
             nova.na_foto = false;
             self.cena = Some(nova);
             self.largar_fotos()?;
@@ -862,15 +692,12 @@ impl App {
 
     /// Abre os que faltam, um em cada monitor.
     fn abrir_efeitos(&mut self) -> io::Result<()> {
-        let telas: Vec<_> = self.monitores.iter().map(|m| (m.id, m.escala)).collect();
-        for (monitor, escala) in telas {
+        let telas: Vec<_> = self.monitores.iter().map(|m| m.id).collect();
+        for monitor in telas {
             if self.superficies.iter().any(|s| matches!(s.papel, Papel::Efeito { monitor: m, .. } if m == monitor)) {
                 continue;
             }
-            let papel = Papel::Efeito { monitor, foto: None, ponto: None, passa: false };
-            let s = self.superficie(papel, escala as u32 * 120)?;
-            // Ancorada nos quatro lados, por cima de tudo.
-            self.camada(s, monitor, "h100-efeitos", 15, (0, 0))?;
+            self.abrir_efeito(monitor, Papel::Efeito { monitor, foto: None, ponto: None, passa: false })?;
         }
         Ok(())
     }
@@ -885,7 +712,7 @@ impl App {
 
     /// Continua, começa ou termina o risco do ponteiro.
     fn riscar(&mut self, agora: Instant) {
-        if self.foto_em.is_some() || !self.copias.is_empty() {
+        if self.foto_em.is_some() || self.fotos_indo() {
             return;
         }
         let segurando = self.controle.aberto || self.apertado;
@@ -976,20 +803,6 @@ impl App {
         (falta > 0).then(|| fim - Duration::from_secs(falta - 1))
     }
 
-    fn camada(&mut self, s: Id, monitor: Id, nome: &str, ancora: u32, (w, h): (u32, u32)) -> io::Result<()> {
-        let c = self.wl.novo(Tipo::Camada);
-        self.wl.pedir(self.g.camadas, 0, &[U(c), U(s), U(monitor), U(3), S(nome)])?;
-        self.wl.pedir(c, 0, &[U(w), U(h)])?;
-        self.wl.pedir(c, 1, &[U(ancora)])?;
-        self.wl.pedir(c, 2, &[I(-1)])?;
-        if w > 0 {
-            self.wl.pedir(c, 3, &[I(16), I(16), I(16), I(16)])?;
-        }
-        self.wl.pedir(s, 6, &[])?;
-        self.superficies.last_mut().unwrap().partes.insert(0, (c, 7));
-        Ok(())
-    }
-
     fn fechar_efeitos(&mut self) -> io::Result<()> {
         let ids: Vec<_> = self.superficies.iter()
             .filter(|s| matches!(s.papel, Papel::Efeito { .. })).map(|s| s.id).collect();
@@ -999,7 +812,7 @@ impl App {
     /// Mostra um cartão no canto da tela por alguns segundos.
     fn avisar(&mut self, titulo: &str, texto: &str, agora: Instant) -> io::Result<()> {
         eprintln!("h100: {titulo}. {texto}");
-        if self.g.camadas == 0 {
+        if !self.mostra_efeitos() {
             self.recado = Some((titulo.into(), agora + ms(4000)));
             return Ok(());
         }
@@ -1007,99 +820,7 @@ impl App {
         if let Some(id) = velho.map(|s| s.id) {
             self.destruir(id)?;
         }
-        let papel = Papel::Aviso { titulo: titulo.into(), texto: texto.into(), fim: agora + ms(7000) };
-        let escala = self.monitores.first().map_or(1, |m| m.escala) as u32 * 120;
-        let s = self.superficie(papel, escala)?;
-        self.deixar_passar(s, true)?;
-        self.camada(s, 0, "h100-aviso", 1 | 8, (360, 76))
-    }
-
-    /// Uma região vazia deixa os cliques passarem; sem região, a superfície toda os recebe.
-    fn deixar_passar(&mut self, s: Id, passa: bool) -> io::Result<()> {
-        if !passa {
-            return self.wl.pedir(s, 5, &[U(0)]);
-        }
-        let r = self.wl.novo(Tipo::Regiao);
-        self.wl.pedir(self.g.compositor, 1, &[U(r)])?;
-        self.wl.pedir(s, 5, &[U(r)])?;
-        self.wl.pedir(r, 0, &[])
-    }
-
-    // Foto da tela, para a lupa, o desfoque e o borrão
-
-    fn fotografar(&mut self) -> io::Result<()> {
-        if self.g.copiador == 0 || self.monitores.is_empty() {
-            return self.mostrar_com(vec![]);
-        }
-        for m in &self.monitores {
-            let id = self.wl.novo(Tipo::Copia);
-            self.wl.pedir(self.g.copiador, 0, &[U(id), I(0), U(m.id)])?;
-            self.copias.push(Copia {
-                id, monitor: m.id, buffer: 0, memoria: None, formato: 0, w: 0, h: 0, passo: 0,
-                invertida: false, pronta: None,
-            });
-        }
-        Ok(())
-    }
-
-    fn largar_fotos(&mut self) -> io::Result<()> {
-        self.foto_em = None;
-        for c in std::mem::take(&mut self.copias) {
-            self.wl.pedir(c.id, 1, &[])?;
-            if c.buffer != 0 {
-                self.wl.pedir(c.buffer, 0, &[])?;
-            }
-        }
-        Ok(())
-    }
-
-    fn evento_da_copia(&mut self, mut e: Evento) -> io::Result<()> {
-        let Some(i) = self.copias.iter().position(|c| c.id == e.de) else { return Ok(()) };
-        let monitor = self.copias[i].monitor;
-        let giro = self.monitores.iter().find(|m| m.id == monitor).map_or(0, |m| m.giro);
-        let c = &mut self.copias[i];
-        match e.codigo {
-            0 => {
-                c.formato = e.u();
-                (c.w, c.h, c.passo) = (e.u() as usize, e.u() as usize, e.u() as usize);
-                if self.versao_copia < 3 {
-                    self.copiar(i)?;
-                }
-            }
-            1 => c.invertida = e.u() & 1 != 0,
-            2 => {
-                c.pronta = Some(c.imagem(giro));
-                self.fotos_prontas()?;
-            }
-            3 => {
-                eprintln!("h100: não consegui copiar a tela");
-                c.pronta = Some(None);
-                self.fotos_prontas()?;
-            }
-            6 => self.copiar(i)?,
-            _ => {}
-        }
-        Ok(())
-    }
-
-    fn copiar(&mut self, i: usize) -> io::Result<()> {
-        let c = &self.copias[i];
-        let (id, w, h, passo, formato) = (c.id, c.w, c.h, c.passo, c.formato);
-        let memoria = Memoria::nova(passo / 4 * h)?;
-        let b = self.buffer(&memoria, w, h, passo, formato)?;
-        self.wl.pedir(id, 0, &[U(b)])?;
-        let c = &mut self.copias[i];
-        (c.buffer, c.memoria) = (b, Some(memoria));
-        Ok(())
-    }
-
-    fn fotos_prontas(&mut self) -> io::Result<()> {
-        if self.copias.iter().any(|c| c.pronta.is_none()) {
-            return Ok(());
-        }
-        let fotos = self.copias.iter_mut().map(|c| (c.monitor, c.pronta.take().flatten())).collect();
-        self.largar_fotos()?;
-        self.mostrar_com(fotos)
+        self.abrir_aviso(Papel::Aviso { titulo: titulo.into(), texto: texto.into(), fim: agora + ms(7000) })
     }
 
     /// Abre os efeitos com as fotos que chegaram.
@@ -1114,7 +835,7 @@ impl App {
                 *foto = nova.map(|i| tipo.preparar(i));
                 // A imagem depende da foto, que não entra na comparação do que mudou.
                 (s.suja, s.mostrado) = (true, None);
-                s.quadros.iter_mut().for_each(|q| q.tem = None);
+                s.parte.refazer();
             }
         }
         self.mudar_cursor()
@@ -1122,144 +843,41 @@ impl App {
 
     // Teclas
 
-    /// Manda a tecla para a apresentação. Um clique na janela deixa o foco nela, então no
-    /// Niri o foco volta antes para a janela anterior.
+    /// Manda a tecla para a apresentação. Um clique na janela deixa o foco nela, então ele
+    /// volta antes para a janela anterior.
     fn tecla(&mut self, t: Tecla) {
         let mut espera = ms(0);
         if self.janela_com_foco {
-            if let Some(s) = env::var_os("NIRI_SOCKET") {
-                match foco_anterior(Path::new(&s)) {
-                    Ok(()) => espera = ms(120),
-                    Err(e) => return self.recado(&format!("O Niri não trocou de janela: {e}")),
-                }
+            match self.devolver_foco() {
+                Ok(Some(n)) => espera = n,
+                Ok(None) => {}
+                Err(e) => return self.recado(&format!("Não consegui voltar para a outra janela: {e}")),
             }
         }
         self.tecla_em = Some((t, Instant::now() + espera));
     }
 
-    fn enviar_tecla(&mut self, t: Tecla) -> io::Result<()> {
-        if self.g.teclados == 0 || self.g.assento == 0 {
-            self.recado("Este ambiente gráfico não permite enviar teclas");
-            return Ok(());
-        }
-        // Os códigos são os de um teclado comum: alguns programas olham o código, não o nome.
-        let codigo = match t {
-            Tecla::Proximo => 109,
-            Tecla::Anterior => 104,
-            Tecla::Iniciar => 63,
-            Tecla::Sair => 1,
-        };
-        let mut mapa = MAPA_DE_TECLAS.as_bytes().to_vec();
-        mapa.push(0);
-        let f = sistema::arquivo_com(&mapa)?;
-        let v = self.wl.novo(Tipo::TecladoVirtual);
-        self.wl.pedir(self.g.teclados, 0, &[U(self.g.assento), U(v)])?;
-        self.wl.pedir(v, 0, &[U(1), F(f.as_raw_fd()), U(mapa.len() as u32)])?;
-        self.wl.pedir(v, 2, &[U(0), U(0), U(0), U(0)])?;
-        let hora = self.inicio.elapsed().as_millis() as u32;
-        self.wl.pedir(v, 1, &[U(hora), U(codigo), U(1)])?;
-        self.wl.pedir(v, 1, &[U(hora + 1), U(codigo), U(0)])?;
-        let r = self.wl.novo(Tipo::Resposta);
-        self.wl.pedir(DISPLAY, 0, &[U(r)])?;
-        self.teclas_indo.push((r, v));
-        Ok(())
-    }
-
     // Desenho
-
-    fn superficie(&mut self, papel: Papel, escala: u32) -> io::Result<Id> {
-        let id = self.wl.novo(Tipo::Superficie);
-        self.wl.pedir(self.g.compositor, 0, &[U(id)])?;
-        let mut partes = vec![];
-        let mut janelinha = None;
-        if self.g.janelinhas != 0 {
-            let j = self.wl.novo(Tipo::Janelinha);
-            self.wl.pedir(self.g.janelinhas, 1, &[U(j), U(id)])?;
-            partes.push((j, 0));
-            janelinha = Some(j);
-            if self.g.escalas != 0 {
-                let e = self.wl.novo(Tipo::Escala);
-                self.wl.pedir(self.g.escalas, 1, &[U(e), U(id)])?;
-                partes.push((e, 0));
-            }
-        }
-        self.superficies.push(Superficie {
-            id, papel, partes, janelinha, w: 0, h: 0,
-            // Sem o recurso de ajustar o tamanho, a imagem precisa ter um ponto por ponto.
-            escala: if janelinha.is_some() { escala.max(120) } else { 120 },
-            quadros: vec![], pronta: false, suja: true, espera: None, mostrado: None,
-        });
-        Ok(id)
-    }
-
-    fn destruir(&mut self, id: Id) -> io::Result<()> {
-        let Some(i) = self.superficies.iter().position(|s| s.id == id) else { return Ok(()) };
-        let s = self.superficies.remove(i);
-        for (parte, codigo) in s.partes {
-            self.wl.pedir(parte, codigo, &[])?;
-        }
-        self.wl.pedir(s.id, 0, &[])?;
-        for q in s.quadros {
-            self.wl.pedir(q.id, 0, &[])?;
-        }
-        if self.mouse_em == id {
-            self.mouse_em = 0;
-        }
-        Ok(())
-    }
-
-    fn buffer(&mut self, m: &Memoria, w: usize, h: usize, passo: usize, formato: u32) -> io::Result<Id> {
-        let pool = self.wl.novo(Tipo::Pool);
-        self.wl.pedir(self.g.shm, 0, &[U(pool), F(m.arquivo.as_raw_fd()), I((passo * h) as i32)])?;
-        let b = self.wl.novo(Tipo::Buffer);
-        self.wl.pedir(pool, 0, &[U(b), I(0), I(w as i32), I(h as i32), I(passo as i32), U(formato)])?;
-        self.wl.pedir(pool, 1, &[])?;
-        Ok(b)
-    }
 
     fn pintar(&mut self) -> io::Result<()> {
         for i in 0..self.superficies.len() {
             let s = &self.superficies[i];
-            if s.pronta && s.suja && s.espera.is_none() && s.w > 0 && s.h > 0 {
+            if s.pronta && s.suja && !s.parte.esperando() && s.w > 0 && s.h > 0 {
                 self.pintar_uma(i)?;
             }
         }
         Ok(())
     }
 
-    fn pintar_uma(&mut self, i: usize) -> io::Result<()> {
-        let s = &mut self.superficies[i];
-        let pontos = |n: i32| ((n as u32 * s.escala + 60) / 120) as usize;
-        let (w, h) = (pontos(s.w), pontos(s.h));
-        // Joga fora as imagens livres de outro tamanho.
-        let (velhos, bons): (Vec<_>, Vec<_>) =
-            std::mem::take(&mut s.quadros).into_iter().partition(|q| q.livre && (q.w, q.h) != (w, h));
-        s.quadros = bons;
-        for q in velhos {
-            self.wl.pedir(q.id, 0, &[])?;
-        }
-        let s = &self.superficies[i];
-        let k = match s.quadros.iter().position(|q| q.livre) {
-            Some(k) => k,
-            None if s.quadros.len() >= 3 => return Ok(()), // espera uma ficar livre
-            None => {
-                let memoria = Memoria::nova(w * h)?;
-                let formato = matches!(s.papel, Papel::Janela) as u32; // 1: sem transparência
-                let id = self.buffer(&memoria, w, h, w * 4, formato)?;
-                let q = Quadro { id, memoria, w, h, livre: true, tem: None };
-                self.superficies[i].quadros.push(q);
-                self.superficies[i].quadros.len() - 1
-            }
-        };
-
+    /// Desenha a superfície `i` em `pontos`, que mostra `tem`. Devolve o pedaço que mudou, em
+    /// pontos, e, se mudou quem recebe os cliques, se eles passam. None: nada a mostrar.
+    fn compor(&mut self, i: usize, pontos: &mut [u32], (w, h): (usize, usize), tem: &mut Option<Desenhado>) -> Option<(Ret, Option<bool>)> {
         let s = &mut self.superficies[i];
         let escala = s.escala as f32 / 120.0;
-        let q = &mut s.quadros[k];
-        let mut t = Tela::nova(q.memoria.pontos(), w, h, escala);
+        let mut t = Tela::nova(pontos, w, h, escala);
         let mut dano = None;
-        // Mudou quem recebe os cliques: verdadeiro se eles passam.
         let mut regiao = None;
-        match &s.papel {
+        match &mut s.papel {
             Papel::Janela => self.janela.desenhar(&mut t, &mut self.fontes, &self.visao),
             Papel::Aviso { titulo, texto, .. } => {
                 let r = ret(0.0, 0.0, s.w as f32, s.h as f32);
@@ -1269,8 +887,8 @@ impl App {
                 t.texto(&mut self.fontes.normal, texto, 18.0, 55.0, 14.0, opaca(0xD8D8DE), Lado::Esquerda);
             }
             Papel::Efeito { monitor, foto, ponto, passa } => {
-                let Some(cena) = &self.cena else { return Ok(()) };
-                let Some(m) = self.monitores.iter_mut().find(|m| m.id == *monitor) else { return Ok(()) };
+                let cena = self.cena.as_ref()?;
+                let m = self.monitores.iter_mut().find(|m| m.id == *monitor)?;
                 let agora = Instant::now();
                 let escolhendo = self.caneta.filter(|c| c.risco == Risco::Borrao && c.monitor == *monitor);
                 let falta = self.fim_da_pausa.map_or(0, |f| segundos_ate(f, agora));
@@ -1281,275 +899,87 @@ impl App {
                 let igual = dano.is_some_and(|r| r.w <= 0.0 || r.h <= 0.0);
                 if igual && *passa != cena.segura_o_mouse() {
                     s.suja = false;
-                    return Ok(());
+                    return None;
                 }
-                if let Some(r) = d.diferenca(&q.tem, &m.riscos) {
+                if let Some(r) = d.diferenca(tem, &m.riscos) {
                     t.cortar(r);
                 }
                 palco::pintar(&mut t, &mut self.fontes, &d, &mut m.riscos, foto.as_ref(), self.onda_em, agora);
                 if *passa == cena.segura_o_mouse() {
-                    regiao = Some(!*passa);
+                    *passa = !*passa;
+                    regiao = Some(*passa);
                 }
-                q.tem = Some(d.clone());
+                *tem = Some(d.clone());
                 s.mostrado = Some(d);
             }
         }
-        if let (Some(nova), Papel::Efeito { passa, .. }) = (regiao, &mut s.papel) {
-            *passa = nova;
-        }
-        q.livre = false;
         s.suja = false;
-        let (id, quadro, janelinha, lw, lh) = (s.id, q.id, s.janelinha, s.w, s.h);
         // Uma folga em volta cobre os arredondamentos.
         let toda = ret(0.0, 0.0, w as f32, h as f32);
-        let d = dano.map_or(toda, |r| {
+        let dano = dano.map_or(toda, |r| {
             ret(r.x * escala, r.y * escala, r.w * escala, r.h * escala).menor(-2.0).corte(&toda)
         });
-        if let Some(passa) = regiao {
-            self.deixar_passar(id, passa)?;
-        }
-        self.wl.pedir(id, 1, &[U(quadro), I(0), I(0)])?;
-        self.wl.pedir(id, 9, &[I(d.x as i32), I(d.y as i32), I(d.w.ceil() as i32 + 1), I(d.h.ceil() as i32 + 1)])?;
-        if let Some(j) = janelinha {
-            self.wl.pedir(j, 2, &[I(lw), I(lh)])?;
-        }
-        let r = self.wl.novo(Tipo::Resposta);
-        self.wl.pedir(id, 3, &[U(r)])?;
-        self.wl.pedir(id, 6, &[])?;
-        self.superficies[i].espera = Some(r);
-        Ok(())
+        Some((dano, regiao))
     }
 
-    // Mensagens do compositor
-
-    fn evento(&mut self, mut e: Evento) -> io::Result<()> {
-        match (e.tipo, e.codigo) {
-            (Tipo::Registro, 0) => {
-                let (nome, interface, versao) = (e.u(), e.s(), e.u());
-                self.anunciado(e.de, nome, &interface, versao)?;
-            }
-            (Tipo::Registro, 1) => {
-                let nome = e.u();
-                self.monitores.retain(|m| m.nome != nome);
-            }
-            (Tipo::Resposta, 0) => {
-                for s in &mut self.superficies {
-                    if s.espera == Some(e.de) {
-                        s.espera = None;
-                    }
-                }
-                if let Some(i) = self.teclas_indo.iter().position(|t| t.0 == e.de) {
-                    let (_, teclado) = self.teclas_indo.remove(i);
-                    self.wl.pedir(teclado, 3, &[])?;
-                }
-            }
-            (Tipo::Buffer, 0) => {
-                for q in self.superficies.iter_mut().flat_map(|s| &mut s.quadros) {
-                    q.livre |= q.id == e.de;
-                }
-            }
-            (Tipo::Monitor, 0) => {
-                // Posição, medidas, tipo de ponto, marca e modelo vêm antes.
-                for _ in 0..5 {
-                    e.u();
-                }
-                e.s();
-                e.s();
-                let giro = e.u();
-                if let Some(m) = self.monitores.iter_mut().find(|m| m.id == e.de) {
-                    m.giro = giro;
-                }
-            }
-            (Tipo::Monitor, 3) => {
-                let escala = e.i();
-                if let Some(m) = self.monitores.iter_mut().find(|m| m.id == e.de) {
-                    m.escala = escala.max(1);
-                }
-            }
-            // Chegou depois de a superfície fechar: responder derrubaria a conexão.
-            (Tipo::XdgSuperficie | Tipo::Camada, 0) if self.dona(e.de).is_none() => {}
-            (Tipo::WmBase, 0) => {
-                let n = e.u();
-                self.wl.pedir(e.de, 3, &[U(n)])?;
-            }
-            (Tipo::XdgSuperficie, 0) => {
-                let n = e.u();
-                self.wl.pedir(e.de, 4, &[U(n)])?;
-                if let Some(s) = self.dona(e.de) {
-                    (s.pronta, s.suja) = (true, true);
-                }
-            }
-            (Tipo::Toplevel, 0) => {
-                let (w, h) = (e.i(), e.i());
-                if let Some(s) = self.dona(e.de) {
-                    if w > 0 {
-                        s.w = w;
-                    }
-                    if h > 0 {
-                        s.h = h;
-                    }
-                }
-            }
-            (Tipo::Toplevel, 1) => self.fechar_janela(),
-            (Tipo::Camada, 0) => {
-                let (n, w, h) = (e.u(), e.i(), e.i());
-                self.wl.pedir(e.de, 6, &[U(n)])?;
-                if let Some(s) = self.dona(e.de) {
-                    (s.w, s.h, s.pronta, s.suja) = (w, h, true, true);
-                }
-            }
-            (Tipo::Camada, 1) => {
-                if let Some(id) = self.dona(e.de).map(|s| s.id) {
-                    self.destruir(id)?;
-                }
-            }
-            (Tipo::Escala, 0) => {
-                let escala = e.u();
-                if let Some(s) = self.dona(e.de).filter(|s| s.escala != escala) {
-                    (s.escala, s.suja) = (escala, true);
-                }
-            }
-            (Tipo::Copia, _) => self.evento_da_copia(e)?,
-            (Tipo::Assento, 0) => {
-                let tem = e.u();
-                self.aparelhos_de_entrada(tem)?;
-            }
-            (Tipo::Ponteiro, _) => self.mouse(e)?,
-            (Tipo::Teclado, _) => self.teclado(e),
-            _ => {}
-        }
-        Ok(())
-    }
-
-    /// A superfície a que um objeto pertence.
-    fn dona(&mut self, parte: Id) -> Option<&mut Superficie> {
-        self.superficies.iter_mut().find(|s| s.partes.iter().any(|p| p.0 == parte))
-    }
-
-    fn anunciado(&mut self, registro: Id, nome: u32, interface: &str, versao: u32) -> io::Result<()> {
-        let (tipo, maxima) = match interface {
-            "wl_compositor" => (Tipo::Compositor, 4),
-            "wl_shm" => (Tipo::Shm, 1),
-            "wl_seat" => (Tipo::Assento, 3),
-            "wl_output" => (Tipo::Monitor, 2),
-            "xdg_wm_base" => (Tipo::WmBase, 1),
-            "zwlr_layer_shell_v1" => (Tipo::Camadas, 1),
-            "zwlr_screencopy_manager_v1" => (Tipo::Copiador, 3),
-            "zwp_virtual_keyboard_manager_v1" => (Tipo::TecladosVirtuais, 1),
-            "wp_viewporter" => (Tipo::Janelinhas, 1),
-            "wp_fractional_scale_manager_v1" => (Tipo::Escalas, 1),
-            "wp_cursor_shape_manager_v1" => (Tipo::Cursores, 1),
-            _ => return Ok(()),
-        };
-        let versao = versao.min(maxima);
-        let id = self.wl.novo(tipo);
-        self.wl.pedir(registro, 0, &[U(nome), S(interface), U(versao), U(id)])?;
-        match tipo {
-            Tipo::Compositor => self.g.compositor = id,
-            Tipo::Shm => self.g.shm = id,
-            Tipo::Assento => self.g.assento = id,
-            Tipo::WmBase => self.g.wm = id,
-            Tipo::Camadas => self.g.camadas = id,
-            Tipo::Copiador => (self.g.copiador, self.versao_copia) = (id, versao),
-            Tipo::TecladosVirtuais => self.g.teclados = id,
-            Tipo::Janelinhas => self.g.janelinhas = id,
-            Tipo::Escalas => self.g.escalas = id,
-            Tipo::Cursores => self.g.cursores = id,
-            _ => self.monitores.push(Monitor { id, nome, escala: 1, giro: 0, riscos: Riscos::default() }),
-        }
-        Ok(())
-    }
-
-    /// Mouse e teclado podem chegar e sair a qualquer hora: o receptor do H100 é os dois.
-    fn aparelhos_de_entrada(&mut self, tem: u32) -> io::Result<()> {
-        let assento = self.g.assento;
-        if tem & 1 != 0 && self.ponteiro == 0 {
-            self.ponteiro = self.wl.novo(Tipo::Ponteiro);
-            self.wl.pedir(assento, 0, &[U(self.ponteiro)])?;
-        } else if tem & 1 == 0 && self.ponteiro != 0 {
-            if self.cursor != 0 {
-                self.wl.pedir(self.cursor, 0, &[])?;
-            }
-            self.wl.pedir(self.ponteiro, 1, &[])?;
-            (self.ponteiro, self.cursor, self.mouse_em) = (0, 0, 0);
-        }
-        if tem & 2 != 0 && self.teclado == 0 {
-            self.teclado = self.wl.novo(Tipo::Teclado);
-            self.wl.pedir(assento, 1, &[U(self.teclado)])?;
-        } else if tem & 2 == 0 && self.teclado != 0 {
-            self.wl.pedir(self.teclado, 0, &[])?;
-            (self.teclado, self.janela_com_foco) = (0, false);
-        }
-        Ok(())
-    }
+    // Mouse e teclado
 
     fn mudar_cursor(&mut self) -> io::Result<()> {
         let id = self.mouse_em;
         let Some(s) = self.superficies.iter().find(|s| s.id == id) else { return Ok(()) };
         let forma = match (&s.papel, &self.cena) {
-            (Papel::Janela, _) if self.janela.sobre_botao(&self.visao) => 4,
+            (Papel::Janela, _) if self.janela.sobre_botao(&self.visao) => Forma::Mao,
             (Papel::Efeito { .. }, Some(c)) => match c.apoio {
-                Some(Apoio::Borrao) => 8, // uma cruz
-                None if !c.preta && c.config.cursor => 1,
-                _ => 0, // o próprio efeito mostra o lugar
+                Some(Apoio::Borrao) => Forma::Cruz,
+                None if !c.preta && c.config.cursor => Forma::Seta,
+                _ => Forma::Nenhuma, // o próprio efeito mostra o lugar
             },
-            _ => 1,
+            _ => Forma::Seta,
         };
-        if forma == 0 {
-            return self.wl.pedir(self.ponteiro, 0, &[U(self.entrada), U(0), I(0), I(0)]);
-        }
-        if self.cursor == 0 && self.g.cursores != 0 {
-            self.cursor = self.wl.novo(Tipo::Cursor);
-            self.wl.pedir(self.g.cursores, 1, &[U(self.cursor), U(self.ponteiro)])?;
-        }
-        if self.cursor != 0 {
-            self.wl.pedir(self.cursor, 1, &[U(self.entrada), U(forma)])?;
-        }
-        Ok(())
+        self.por_cursor(forma)
     }
 
-    fn mouse(&mut self, mut e: Evento) -> io::Result<()> {
-        match e.codigo {
-            0 => {
-                (self.entrada, self.mouse_em) = (e.u(), e.u());
-                self.andou(e.f(), e.f());
-                self.mudar_cursor()?;
-            }
-            1 => {
-                let (_, id) = (e.u(), e.u());
-                self.mouse_em = 0;
-                (self.caneta, self.apertado) = (None, false);
-                self.janela.mover(None);
-                self.sujar_janela();
-                if let Some(s) = self.superficies.iter_mut().find(|s| s.id == id) {
-                    if let Papel::Efeito { ponto, .. } = &mut s.papel {
-                        *ponto = None;
-                        s.suja = true;
-                    }
-                }
-            }
-            2 => {
-                e.u();
-                let antes = self.janela.sobre_botao(&self.visao);
-                self.andou(e.f(), e.f());
-                if antes != self.janela.sobre_botao(&self.visao) {
-                    self.mudar_cursor()?;
-                }
-            }
-            3 => {
-                let (serie, _, botao, apertou) = (e.u(), e.u(), e.u(), e.u() == 1);
-                self.clique(serie, botao, apertou)?;
-            }
-            4 => {
-                let (_, eixo, quanto) = (e.u(), e.u(), e.f());
-                if eixo == 0 && self.mouse_na_janela() {
-                    self.janela.rolar(quanto * 3.0);
-                    self.sujar_janela();
-                }
-            }
-            _ => {}
+    fn mouse_entrou(&mut self, id: Id, x: f32, y: f32) -> io::Result<()> {
+        self.mouse_em = id;
+        self.andou(x, y);
+        self.mudar_cursor()
+    }
+
+    fn mouse_andou(&mut self, x: f32, y: f32) -> io::Result<()> {
+        let antes = self.janela.sobre_botao(&self.visao);
+        self.andou(x, y);
+        match antes != self.janela.sobre_botao(&self.visao) {
+            true => self.mudar_cursor(),
+            false => Ok(()),
         }
-        Ok(())
+    }
+
+    fn mouse_saiu(&mut self, id: Id) {
+        self.mouse_em = 0;
+        (self.caneta, self.apertado) = (None, false);
+        self.janela.mover(None);
+        self.sujar_janela();
+        if let Some(s) = self.superficies.iter_mut().find(|s| s.id == id) {
+            if let Papel::Efeito { ponto, .. } = &mut s.papel {
+                *ponto = None;
+                s.suja = true;
+            }
+        }
+    }
+
+    fn rolou(&mut self, quanto: f32) {
+        if self.mouse_na_janela() {
+            self.janela.rolar(quanto);
+            self.sujar_janela();
+        }
+    }
+
+    /// Uma tecla do teclado, pelo código do Linux, com a nossa janela em foco.
+    fn teclou(&mut self, codigo: u32) {
+        if let Some(a) = self.janela.tecla(codigo, self.shift, &self.visao) {
+            self.agir(a, 0.0);
+        }
+        self.sujar_janela();
     }
 
     fn mouse_na_janela(&mut self) -> bool {
@@ -1583,112 +1013,49 @@ impl App {
         }
     }
 
-    fn clique(&mut self, serie: u32, botao: u32, apertou: bool) -> io::Result<()> {
+    /// Verdadeiro: apertou um lugar vazio do topo, que move a janela.
+    fn clique(&mut self, botao: BotaoDoMouse, apertou: bool) -> bool {
         if !self.mouse_na_janela() {
             if self.mouse_em != 0 {
                 self.clique_no_efeito(botao, apertou);
             }
-            return Ok(());
+            return false;
         }
-        if botao != BOTAO_ESQUERDO {
-            return Ok(());
+        if botao != BotaoDoMouse::Esquerdo {
+            return false;
         }
+        let mut arrastar = false;
         if apertou {
             let (em_algo, acao) = self.janela.apertar(&self.visao);
             if let Some((a, v)) = acao {
                 self.agir(a, v);
             }
-            if !em_algo {
-                let top = self.janela_aberta().map_or(0, |s| s.partes[0].0);
-                self.wl.pedir(top, 5, &[U(self.g.assento), U(serie)])?;
-            }
+            arrastar = !em_algo;
         } else if let Some(a) = self.janela.soltar(&self.visao) {
             self.agir(a, 0.0);
         }
         self.sujar_janela();
-        Ok(())
+        arrastar
     }
 
-    fn clique_no_efeito(&mut self, botao: u32, apertou: bool) {
+    fn clique_no_efeito(&mut self, botao: BotaoDoMouse, apertou: bool) {
         // O risco vai até o último lugar do ponteiro antes de o botão mudar.
         self.riscar(Instant::now());
         if !apertou {
-            self.apertado &= botao != BOTAO_ESQUERDO;
+            self.apertado &= botao != BotaoDoMouse::Esquerdo;
         } else if self.controle.preta {
             self.controle.preta = false;
         } else {
             match self.controle.apoio {
-                Some(a) if !a.desenha() || botao == BOTAO_DIREITO => self.controle.apoio = None,
-                Some(Apoio::Marcar | Apoio::Quadro) if botao == BOTAO_DO_MEIO => self.limpar(),
-                Some(_) => self.apertado |= botao == BOTAO_ESQUERDO,
+                Some(a) if !a.desenha() || botao == BotaoDoMouse::Direito => self.controle.apoio = None,
+                Some(Apoio::Marcar | Apoio::Quadro) if botao == BotaoDoMouse::Meio => self.limpar(),
+                Some(_) => self.apertado |= botao == BotaoDoMouse::Esquerdo,
                 None => self.onda_em = Some(Instant::now()),
             }
         }
         self.riscar(Instant::now());
     }
-
-    fn teclado(&mut self, mut e: Evento) {
-        match e.codigo {
-            1 | 2 => {
-                let (_, id) = (e.u(), e.u());
-                let nossa = self.janela_aberta().is_some_and(|s| s.id == id);
-                self.janela_com_foco = e.codigo == 1 && nossa;
-                self.shift = false;
-            }
-            3 => {
-                let (_, _, codigo, apertou) = (e.u(), e.u(), e.u(), e.u() == 1);
-                if codigo == 42 || codigo == 54 {
-                    self.shift = apertou;
-                } else if apertou && self.janela_com_foco {
-                    if let Some(a) = self.janela.tecla(codigo, self.shift, &self.visao) {
-                        self.agir(a, 0.0);
-                    }
-                    self.sujar_janela();
-                }
-            }
-            _ => {}
-        }
-    }
 }
-
-impl Copia {
-    /// Passa a foto para o nosso formato de cor e a deixa em pé.
-    fn imagem(&mut self, giro: u32) -> Option<Imagem> {
-        const XBGR: u32 = 0x3432_4258;
-        const ABGR: u32 = 0x3432_4241;
-        let (w, h, linha) = (self.w, self.h, self.passo / 4);
-        if ![0, 1, XBGR, ABGR].contains(&self.formato) || linha < w {
-            eprintln!("h100: formato de foto desconhecido: {:#x}", self.formato);
-            return None;
-        }
-        let origem = self.memoria.as_mut()?.pontos();
-        let mut pontos = Vec::with_capacity(w * h);
-        for y in 0..h {
-            let y = if self.invertida { h - 1 - y } else { y };
-            pontos.extend_from_slice(&origem[y * linha..y * linha + w]);
-        }
-        if self.formato > 1 {
-            for p in &mut pontos {
-                *p = *p & 0xFF00_FF00 | (*p & 0xFF) << 16 | (*p >> 16 & 0xFF);
-            }
-        }
-        Some(Imagem { w, h, pontos }.em_pe(giro))
-    }
-}
-
-/// Um teclado com as quatro teclas que usamos, nos códigos de sempre (os do Linux mais 8).
-const MAPA_DE_TECLAS: &str = r#"xkb_keymap {
-xkb_keycodes "h100" { minimum = 8; maximum = 255; <ESC> = 9; <FK05> = 71; <PGUP> = 112; <PGDN> = 117; };
-xkb_types "h100" { include "complete" };
-xkb_compatibility "h100" { include "complete" };
-xkb_symbols "h100" {
-key <ESC> { [ Escape ] };
-key <FK05> { [ F5 ] };
-key <PGUP> { [ Prior ] };
-key <PGDN> { [ Next ] };
-};
-};
-"#;
 
 /// O retângulo entre onde o arrasto começou e onde está.
 fn trecho(c: &Caneta) -> Ret {
@@ -1701,20 +1068,7 @@ fn segundos_ate(fim: Instant, agora: Instant) -> u64 {
     fim.saturating_duration_since(agora).as_millis().div_ceil(1000) as u64
 }
 
-/// Pede ao Niri para devolver o foco à janela usada antes.
-fn foco_anterior(soquete: &Path) -> io::Result<()> {
-    let mut s = UnixStream::connect(soquete)?;
-    s.set_read_timeout(Some(ms(500)))?;
-    s.write_all(b"{\"Action\":{\"FocusWindowPrevious\":{}}}\n")?;
-    let mut resposta = String::new();
-    BufReader::new(s).read_line(&mut resposta)?;
-    match resposta.starts_with("{\"Ok\"") {
-        true => Ok(()),
-        false => Err(io::Error::other(resposta.trim().to_string())),
-    }
-}
-
-/// Toca dois bipes, se o sistema tiver um tocador. O som é gerado aqui.
+/// Toca dois bipes. O som é gerado aqui.
 fn bipar() {
     const TAXA: u32 = 22050;
     let onda: Vec<u8> = (0..TAXA * 6 / 10)
@@ -1735,15 +1089,5 @@ fn bipar() {
     wav.extend(b"data");
     wav.extend(n.to_le_bytes());
     wav.extend(onda);
-    let arquivo = caminho_do_soquete().with_extension("wav");
-    if fs::write(&arquivo, wav).is_err() {
-        return;
-    }
-    for tocador in ["pw-play", "paplay", "aplay"] {
-        let p = Command::new(tocador).arg(&arquivo).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
-        if let Ok(mut p) = p {
-            std::thread::spawn(move || p.wait());
-            return;
-        }
-    }
+    so::tocar(wav);
 }

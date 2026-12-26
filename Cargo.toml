@@ -1,12 +1,17 @@
 [package]
 name = "h100-apresentador"
-version = "0.4.1"
+version = "0.5.0"
 edition = "2021"
 description = "Holofote, lupa, laser e tempo para o passador de slides H100"
 publish = false
 
 # De propósito: nenhuma dependência.
 [dependencies]
+
+# Só para os testes de tela no Windows.
+[[example]]
+name = "slides"
+path = "testes/slides_windows.rs"
 
 [profile.release]
 opt-level = 3

@@ -1,8 +1,7 @@
-//! Um H100 de mentira, que fala os mesmos bytes do receptor por um soquete.
+//! Um H100 de mentira, que fala os mesmos bytes do receptor sem fio nenhum.
 
 use crate::protocolo as p;
-use crate::usb::{Formato, Porta};
-use std::os::unix::net::UnixDatagram;
+use crate::usb::{self, Formato, Ponta, Porta};
 
 /// Tipo comum; o valor real não é conhecido e o programa oficial o ignora.
 pub const DADOS: u8 = 0x01;
@@ -20,7 +19,7 @@ pub enum Botao {
 }
 
 pub struct Simulador {
-    lado: UnixDatagram,
+    lado: Ponta,
     botoes: u8,
     enviadas: usize,
     /// Última resposta válida do computador.
@@ -30,20 +29,17 @@ pub struct Simulador {
 
 impl Simulador {
     pub fn novo() -> std::io::Result<(Self, Porta)> {
-        let (lado, outro) = UnixDatagram::pair()?;
-        lado.set_nonblocking(true)?;
-        outro.set_nonblocking(true)?;
         let formato =
             Formato { entrada_numerada: false, id_saida: 0, bytes_saida: p::TAMANHO_SAIDA };
+        let (lado, porta) = usb::par(formato)?;
         let s = Simulador { lado, botoes: 0, enviadas: 0, visor: None, vibracoes: 0 };
-        Ok((s, Porta::de(outro.into(), formato)))
+        Ok((s, porta))
     }
 
     fn enviar(&mut self, tipo: u8, botoes: u8) {
         let chave = CHAVES[self.enviadas % CHAVES.len()];
         self.enviadas += 1;
-        // Fila cheia: a mensagem se perde, como numa falha de rádio.
-        let _ = self.lado.send(&p::montar_entrada(p::Entrada { tipo, botoes, valor: 0 }, chave));
+        self.lado.enviar(&p::montar_entrada(p::Entrada { tipo, botoes, valor: 0 }, chave));
     }
 
     /// Chamada periódica, como a do aparelho. Lê as respostas pendentes.
@@ -54,7 +50,7 @@ impl Simulador {
 
     pub fn ler_respostas(&mut self) {
         let mut b = [0; 64];
-        while let Ok(n) = self.lado.recv(&mut b) {
+        while let Some(n) = self.lado.receber(&mut b) {
             let Some(lida) = b[..n].get(1..).and_then(p::ler_saida) else { continue };
             self.visor = Some(lida);
             if lida.vibrar {

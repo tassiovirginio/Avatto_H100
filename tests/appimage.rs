@@ -1,4 +1,5 @@
 //! Confere o AppImage pronto. Sem H100_APPIMAGE=/caminho não há o que conferir.
+#![cfg(unix)]
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

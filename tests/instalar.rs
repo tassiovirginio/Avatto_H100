@@ -1,4 +1,5 @@
 //! Instala e remove numa pasta pessoal de mentira, sem pedir senha.
+#![cfg(unix)]
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

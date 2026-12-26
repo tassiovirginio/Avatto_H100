@@ -1,6 +1,7 @@
 //! O ícone da bandeja e as mensagens do D-Bus, sem precisar de uma barra.
+#![cfg(unix)]
 
-use h100_apresentador::bandeja::{desenho, Estado, Pedido};
+use h100_apresentador::bandeja::{Estado, Pedido};
 use h100_apresentador::controle::Apoio;
 use h100_apresentador::dbus::{enderecos, qualquer, s, tabela, Mensagem, CHAMADA, V};
 
@@ -154,15 +155,4 @@ fn icone_conta_como_esta_o_passador() {
     assert_eq!(ler(&e, "NaoExiste"), None);
     assert!(e.responder(&chamada("a.b", "C", vec![])).is_none());
     assert!(e.responder(&chamada("com.canonical.dbusmenu", "GetLayout", vec![])).is_none());
-}
-
-#[test]
-fn desenho_do_icone() {
-    for n in [22, 64] {
-        let d = desenho(n, 0x1C63C4);
-        assert_eq!(d.len(), n * n);
-        assert_eq!(d[0] >> 24, 0, "canto transparente");
-        assert_eq!(d[n * (n / 2) + n / 2], 0xFFFF_FFFF, "centro branco");
-        assert_eq!(d[n * (n / 2) + n / 8], 0xFF1C_63C4, "borda azul");
-    }
 }

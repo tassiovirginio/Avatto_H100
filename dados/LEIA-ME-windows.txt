@@ -1,0 +1,18 @@
+Apresentador H100 para Windows 10 e 11 (64 bits)
+Não é oficial e não tem vínculo com o fabricante.
+
+1. Extraia a pasta e deixe o programa em um lugar fixo.
+2. Feche o programa oficial do passador, se estiver aberto.
+3. Conecte o receptor USB e abra o h100-apresentador.exe. Não precisa instalar.
+
+O Windows pode avisar que não conhece o programa, porque ele não tem assinatura digital paga.
+Se você confia no lugar de onde baixou, clique em "Mais informações" e em "Executar assim mesmo".
+
+O ícone fica perto do relógio. Se não aparecer, clique na setinha para cima.
+
+Sem o aparelho por perto? Clique em Simular para experimentar tudo.
+
+Para remover: desligue "Abrir junto com o computador", encerre pelo ícone e apague a pasta.
+As preferências ficam em %APPDATA%\h100-apresentador.
+
+Código e ajuda: https://github.com/tassiovirginio/Avatto_H100

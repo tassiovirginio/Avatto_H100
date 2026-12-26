@@ -1,6 +1,6 @@
 # Apresentador H100
 
-Aplicativo para usar o passador de slides H100 no Linux com **Wayland e Niri**.
+Aplicativo para usar o passador de slides H100 no Linux com **Wayland e Niri** e no **Windows 10 e 11**.
 Não é oficial e não tem vínculo com o fabricante.
 
 Escrito em Rust. É um arquivo só: não precisa instalar biblioteca nem outro programa.
@@ -9,7 +9,7 @@ Escrito em Rust. É um arquivo só: não precisa instalar biblioteca nem outro p
 
 ![Os efeitos sobre um slide](telas/efeitos.png)
 
-## Instalar
+## Instalar no Linux
 
 1. Baixe o pacote em [Releases](https://github.com/tassiovirginio/Avatto_H100/releases/latest),
    extraia e abra um terminal na pasta.
@@ -39,6 +39,22 @@ Se aparecer um erro sobre FUSE, instale o pacote `fuse3` ou use `--appimage-extr
 Quer experimentar antes? `./h100-apresentador --simular` abre tudo sem instalar.
 
 Sem o aparelho por perto? Clique em **Simular** para experimentar tudo.
+
+## Usar no Windows
+
+1. Baixe o arquivo `windows-x86_64.zip` em Releases e extraia em uma pasta fixa.
+2. Feche o programa oficial do passador, se estiver aberto.
+3. Conecte o receptor e abra `h100-apresentador.exe`. Não precisa instalar nem ter senha de administrador.
+
+- **Aviso do Windows:** o programa não tem assinatura digital, então pode aparecer "O Windows
+  protegeu o computador". Clique em "Mais informações" e em "Executar assim mesmo".
+- **Ícone:** fica perto do relógio. Se não aparecer, clique na setinha para cima.
+- **Atalhos:** `h100-apresentador.exe --fazer preta`, com as mesmas funções da lista abaixo.
+- **Para remover:** desligue "Abrir junto com o computador", encerre e apague a pasta. As
+  preferências ficam em `%APPDATA%\h100-apresentador`.
+
+Precisa do Windows de 64 bits, versão 1703 ou mais nova. **Só foi testado no Wine**, que imita o
+Windows: falta conferir em um Windows de verdade, com o aparelho.
 
 ## Botões do H100
 
@@ -122,7 +138,7 @@ Para abrir junto com o Niri, ligue "Abrir junto com o computador" na aba Aparelh
 
 ## Limitações
 
-- **Funcionou com um H100 real**, em teste feito pelo autor do projeto. As mensagens vêm da leitura do programa oficial.
+- **Funcionou com um H100 real no Linux**, em teste feito pelo autor do projeto. As mensagens vêm da leitura do programa oficial.
 - A lupa, o desfoque e o borrão usam uma foto da tela tirada ao abrir: um vídeo fica parado neles.
 - Grifos e borrões ficam presos à tela, não ao slide: limpe antes de passar para o próximo.
 - O borrão mostra o trecho original até você terminar de arrastar. Esconda antes de compartilhar.
@@ -164,12 +180,23 @@ esperada e monta o arquivo. Precisa do `mksquashfs` (pacote `squashfs-tools`) e 
 empacotar/appimage.sh target/release/h100-apresentador
 ```
 
+## Gerar o pacote do Windows
+
+No Linux, com o alvo `x86_64-pc-windows-gnu` do Rust, o MinGW-w64 e o Python 3:
+
+```
+empacotar/windows.sh
+```
+
 ## Testes
 
 - `cargo test --release`: protocolo, regras, desenho, ícone e instalação, sem tela.
 - `H100_APPIMAGE=/caminho/do.AppImage cargo test --release --test appimage`: confere o AppImage.
 - `python3 testes/test_tela.py`: abre um Niri isolado. Só este teste precisa de gnome-shell,
   niri, grim e GTK 4 para Python. Com a Waybar instalada, testa também o ícone nela.
+
+- `testes/test_windows.py`: abre a versão do Windows no Wine, em uma tela isolada. O começo do
+  arquivo diz do que ele precisa.
 
 As letras são da família Noto Sans, licença em `dados/LICENCA-LETRAS.txt`.
 

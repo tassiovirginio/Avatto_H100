@@ -1,4 +1,4 @@
-//! Preferências guardadas em ~/.config/h100-apresentador/config.json.
+//! Preferências guardadas em ~/.config/h100-apresentador/config.json. No Windows, em %APPDATA%.
 
 use crate::controle::{proximo_efeito, APOIOS, EFEITOS, TODOS, TODOS_OS_APOIOS};
 use std::path::PathBuf;
@@ -43,11 +43,18 @@ impl Default for Config {
     }
 }
 
+#[cfg(windows)]
+pub fn pasta_base() -> PathBuf {
+    env::var_os("APPDATA").unwrap_or_default().into()
+}
+
+#[cfg(unix)]
 pub fn pasta_base() -> PathBuf {
     pasta_xdg("XDG_CONFIG_HOME", ".config")
 }
 
 /// Uma pasta padrão do sistema: a da variável, ou a de sempre dentro da pasta pessoal.
+#[cfg(unix)]
 pub fn pasta_xdg(variavel: &str, padrao: &str) -> PathBuf {
     match env::var_os(variavel).filter(|v| !v.is_empty()) {
         Some(v) => v.into(),

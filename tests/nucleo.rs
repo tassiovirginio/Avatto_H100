@@ -13,9 +13,7 @@ use h100_apresentador::protocolo as p;
 use h100_apresentador::simulador::{Botao, Simulador, DADOS};
 use h100_apresentador::tinta::{ponta, viva, vida, Folha, Pedaco, Riscos, Viva};
 use h100_apresentador::usb::{self, Formato, Porta};
-use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
-use std::{env, fs, process};
 
 /// Números sem ordem aparente, iguais em toda execução.
 struct Sorte(u64);
@@ -333,44 +331,53 @@ fn bytes(hexa: &str) -> Vec<u8> {
 }
 
 const DO_FABRICANTE: &str = "0600ff0901a1010902150026ff00750895098102090395089102c0";
-const DE_TECLADO: &str = "05010906a101050719e029e715002501750195088102950575010508190129059102950175039101c0";
 
-/// Uma pasta só deste teste, apagada no fim.
-struct Pasta(PathBuf);
+/// No Linux, as interfaces são pastas do sistema.
+#[cfg(unix)]
+mod pastas {
+    use super::*;
+    use std::path::{Path, PathBuf};
+    use std::{env, fs, process};
 
-impl Pasta {
-    fn nova(nome: &str) -> Self {
-        let p = env::temp_dir().join(format!("h100 {nome} {}", process::id())); // com espaço no nome
-        let _ = fs::remove_dir_all(&p);
-        fs::create_dir_all(&p).unwrap();
-        Pasta(p)
+    const DE_TECLADO: &str = "05010906a101050719e029e715002501750195088102950575010508190129059102950175039101c0";
+
+    /// Uma pasta só deste teste, apagada no fim.
+    struct Pasta(PathBuf);
+
+    impl Pasta {
+        fn nova(nome: &str) -> Self {
+            let p = env::temp_dir().join(format!("h100 {nome} {}", process::id())); // com espaço no nome
+            let _ = fs::remove_dir_all(&p);
+            fs::create_dir_all(&p).unwrap();
+            Pasta(p)
+        }
     }
-}
 
-impl Drop for Pasta {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+    impl Drop for Pasta {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
     }
-}
 
-fn aparelho(base: &Path, nome: &str, hid: &str, descritor: &str) {
-    let d = base.join(nome).join("device");
-    fs::create_dir_all(&d).unwrap();
-    fs::write(d.join("uevent"), format!("DRIVER=hid-generic\nHID_ID={hid}\n")).unwrap();
-    fs::write(d.join("report_descriptor"), bytes(descritor)).unwrap();
-}
+    fn aparelho(base: &Path, nome: &str, hid: &str, descritor: &str) {
+        let d = base.join(nome).join("device");
+        fs::create_dir_all(&d).unwrap();
+        fs::write(d.join("uevent"), format!("DRIVER=hid-generic\nHID_ID={hid}\n")).unwrap();
+        fs::write(d.join("report_descriptor"), bytes(descritor)).unwrap();
+    }
 
-#[test]
-fn escolhe_a_interface_do_fabricante() {
-    let base = Pasta::nova("usb");
-    let h100 = "0003:00000C45:00008101";
-    aparelho(&base.0, "hidraw0", "0003:0000046D:0000C52B", DO_FABRICANTE);
-    aparelho(&base.0, "hidraw1", h100, DE_TECLADO);
-    assert_eq!(usb::procurar(&base.0), None);
-    aparelho(&base.0, "hidraw2", h100, DO_FABRICANTE);
-    let formato = Formato { entrada_numerada: false, id_saida: 0, bytes_saida: 8 };
-    assert_eq!(usb::procurar(&base.0), Some(("/dev/hidraw2".into(), formato)));
-    assert_eq!(usb::procurar(Path::new("/nao/existe")), None);
+    #[test]
+    fn escolhe_a_interface_do_fabricante() {
+        let base = Pasta::nova("usb");
+        let h100 = "0003:00000C45:00008101";
+        aparelho(&base.0, "hidraw0", "0003:0000046D:0000C52B", DO_FABRICANTE);
+        aparelho(&base.0, "hidraw1", h100, DE_TECLADO);
+        assert_eq!(usb::procurar(&base.0), None);
+        aparelho(&base.0, "hidraw2", h100, DO_FABRICANTE);
+        let formato = Formato { entrada_numerada: false, id_saida: 0, bytes_saida: 8 };
+        assert_eq!(usb::procurar(&base.0), Some(("/dev/hidraw2".into(), formato)));
+        assert_eq!(usb::procurar(Path::new("/nao/existe")), None);
+    }
 }
 
 #[test]

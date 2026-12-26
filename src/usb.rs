@@ -1,13 +1,11 @@
-//! Acha o receptor H100 no Linux e conversa com ele por /dev/hidraw.
+//! Acha o receptor H100 e conversa com ele. Cada sistema tem o seu jeito.
 
 use crate::protocolo as p;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, ErrorKind, Read, Write};
-use std::os::fd::{AsRawFd, OwnedFd, RawFd};
-use std::os::unix::fs::OpenOptionsExt;
-use std::path::{Path, PathBuf};
 
-const O_NONBLOCK: i32 = 0o4000;
+#[cfg_attr(unix, path = "usb/linux.rs")]
+#[cfg_attr(windows, path = "usb/windows.rs")]
+mod so;
+pub use so::*;
 
 /// O que o descritor diz sobre a interface do fabricante.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -62,66 +60,4 @@ pub fn ler_descritor(desc: &[u8]) -> Option<Formato> {
     // Um relatório de verdade é pequeno; o limite protege de um descritor estragado.
     let bytes_saida = (saida as usize / 8).clamp(p::TAMANHO_SAIDA, 1024);
     nosso.then_some(Formato { entrada_numerada: numerado, id_saida, bytes_saida })
-}
-
-fn e_h100(uevent: &str) -> bool {
-    let Some(id) = uevent.lines().find_map(|l| l.strip_prefix("HID_ID=")) else { return false };
-    let n: Vec<_> = id.split(':').map(|x| u32::from_str_radix(x.trim(), 16).ok()).collect();
-    n.len() == 3 && n[1] == Some(p::FABRICANTE) && n[2] == Some(p::PRODUTO)
-}
-
-/// Devolve o caminho e o formato do receptor. `base` é /sys/class/hidraw.
-pub fn procurar(base: &Path) -> Option<(PathBuf, Formato)> {
-    let mut nomes: Vec<_> = fs::read_dir(base).ok()?.flatten().map(|e| e.file_name()).collect();
-    nomes.sort();
-    nomes.into_iter().find_map(|nome| {
-        let pasta = base.join(&nome).join("device");
-        let uevent = fs::read(pasta.join("uevent")).ok()?;
-        if !e_h100(&String::from_utf8_lossy(&uevent)) {
-            return None;
-        }
-        let formato = ler_descritor(&fs::read(pasta.join("report_descriptor")).ok()?)?;
-        Some((Path::new("/dev").join(nome), formato))
-    })
-}
-
-/// Um receptor aberto.
-pub struct Porta {
-    arquivo: File,
-    formato: Formato,
-}
-
-impl Porta {
-    pub fn abrir(caminho: &Path, formato: Formato) -> io::Result<Self> {
-        let arquivo =
-            OpenOptions::new().read(true).write(true).custom_flags(O_NONBLOCK).open(caminho)?;
-        Ok(Porta { arquivo, formato })
-    }
-
-    /// Usa um arquivo já aberto, em modo sem espera.
-    pub fn de(fd: OwnedFd, formato: Formato) -> Self {
-        Porta { arquivo: fd.into(), formato }
-    }
-
-    pub fn fd(&self) -> RawFd {
-        self.arquivo.as_raw_fd()
-    }
-
-    /// Devolve uma mensagem, ou None se não houver. Erro: receptor retirado.
-    pub fn ler(&mut self) -> io::Result<Option<Vec<u8>>> {
-        let mut b = [0; 64];
-        match self.arquivo.read(&mut b) {
-            Ok(0) => Err(ErrorKind::UnexpectedEof.into()),
-            Ok(n) => Ok(Some(b[self.formato.entrada_numerada as usize..n].to_vec())),
-            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => Ok(None),
-            Err(e) => Err(e),
-        }
-    }
-
-    pub fn escrever(&mut self, dados: &[u8]) -> io::Result<()> {
-        let mut b = vec![self.formato.id_saida];
-        b.extend(dados);
-        b.resize(1 + self.formato.bytes_saida.max(dados.len()), 0);
-        self.arquivo.write_all(&b)
-    }
 }
