@@ -6,6 +6,7 @@ H100_FOTOS=/pasta guarda capturas. H100_APP=/caminho testa outro executável.
 O aplicativo roda sem nenhum programa do sistema no PATH: tem de bastar sozinho.
 """
 
+import contextlib
 import json
 import os
 import re
@@ -26,6 +27,8 @@ AQUI = os.path.dirname(os.path.abspath(__file__))
 APP = os.environ.get("H100_APP") or os.path.join(
     os.path.dirname(AQUI), "target/release/h100-apresentador")
 NOSSO = "io.h100.Apresentador"
+VIGIA = "org.kde.StatusNotifierWatcher"
+MENU = "com.canonical.dbusmenu"
 CONFIG = """
 hotkey-overlay { skip-at-startup; }
 animations { off; }
@@ -178,18 +181,65 @@ class Tela(unittest.TestCase):
                     f"imports.gi.GLib.get_monotonic_time(), {x + d}, {y}), 1")
         time.sleep(.1)
 
-    def botao(self):
+    def tem_seta(self):
+        com, sem = self.foto("com-seta"), self.foto("sem-seta", seta=False)
+        return any(com(x, y) != sem(x, y) for x in range(890, 930) for y in range(490, 535))
+
+    @contextlib.contextmanager
+    def vigia(self):
+        """O lado da barra: anota quem se registra."""
+        nomes = []
+
+        def chamada(_bus, _de, _caminho, _interface, _membro, corpo, resposta):
+            nomes.append(corpo.unpack()[0])
+            resposta.return_value(None)
+
+        no = Gio.DBusNodeInfo.new_for_xml(
+            f"<node><interface name='{VIGIA}'><method name='RegisterStatusNotifierItem'>"
+            "<arg type='s' direction='in'/></method></interface></node>")
+        registro = self.bus.register_object("/StatusNotifierWatcher", no.interfaces[0], chamada)
+        dbus = ("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus")
+        self.chamar(*dbus, "RequestName", GLib.Variant("(su)", (VIGIA, 4)))
+        try:
+            yield nomes
+        finally:
+            self.chamar(*dbus, "ReleaseName", GLib.Variant("(s)", (VIGIA,)))
+            self.bus.unregister_object(registro)
+
+    @staticmethod
+    def girar():
+        while GLib.MainContext.default().iteration(False):
+            pass
+
+    def chamar(self, nome, caminho, interface, membro, corpo):
+        return self.bus.call_sync(nome, caminho, interface, membro, corpo, None, 0, 3000,
+                                  None).unpack()
+
+    def do_icone(self, nome, qual):
+        return self.chamar(nome, "/StatusNotifierItem", "org.freedesktop.DBus.Properties", "Get",
+                           GLib.Variant("(ss)", ("org.kde.StatusNotifierItem", qual)))[0]
+
+    def menu(self, nome):
+        _, (_, _, itens) = self.chamar(nome, "/MenuBar", MENU, "GetLayout",
+                                       GLib.Variant("(iias)", (0, -1, [])))
+        return {p["label"]: i for i, p, _ in itens if "label" in p}
+
+    def clicar(self, nome, item):
+        self.chamar(nome, "/MenuBar", MENU, "Event",
+                    GLib.Variant("(isvu)", (item, "clicked", GLib.Variant("i", 0), 0)))
+
+    def botao(self, qual="PRIMARY"):
         for e in ("PRESSED", "RELEASED"):
             self.js("global.t.notify_button(imports.gi.GLib.get_monotonic_time(), "
-                    f"imports.gi.Clutter.BUTTON_PRIMARY, imports.gi.Clutter.ButtonState.{e}), 1")
+                    f"imports.gi.Clutter.BUTTON_{qual}, imports.gi.Clutter.ButtonState.{e}), 1")
 
     def fazer(self, *opcoes):
         self.rodar(APP, *opcoes)
 
-    def foto(self, nome):
+    def foto(self, nome, seta=True):
         time.sleep(.35)
         caminho = os.path.join(self.fotos, nome + ".png")
-        self.rodar("grim", "-c", caminho)
+        self.rodar("grim", *(["-c"] if seta else []), caminho)
         p = GdkPixbuf.Pixbuf.new_from_file(caminho)
         dados, passo, canais = p.get_pixels(), p.get_rowstride(), p.get_n_channels()
         return lambda x, y: tuple(dados[y * passo + x * canais:][:3])
@@ -234,8 +284,6 @@ class Tela(unittest.TestCase):
         iguais, total = {True: 0, False: 0}, {True: 0, False: 0}
         for x in range(cx - meio, cx + meio, 2):
             for y in range(cy - meio, cy + meio, 2):
-                if abs(x - cx - 10) < 35 and abs(y - cy - 10) < 35:
-                    continue  # a seta do mouse
                 a, b = lupa(x, y), antes(cx + (x - cx) // 2, cy + (y - cy) // 2)
                 letra = min(b) < 120
                 total[letra] += 1
@@ -301,14 +349,36 @@ class Tela(unittest.TestCase):
         self.ate(lambda: not self.camada(), "efeito sumir")
 
     def test_4_laser(self):
-        self.preparar(efeito=2, cor="#00d020", cursor=False)
+        self.preparar(efeito=2, cor="#00d020")
         self.focar("io.h100.TesteSlides")
         self.ponteiro(900, 500)
         self.experimentar()
-        r, g, b = self.foto("laser")(909, 509)
+        r, g, b = self.foto("laser")(903, 503)
         self.assertGreater(g, 180)
         self.assertLess(max(r, b), 150)
         self.ate(lambda: not self.camada(), "efeito sumir")
+
+    def conferir_seta(self, efeito):
+        """A seta some durante o efeito, a não ser que a pessoa peça para mostrar."""
+        for mostrar in (False, True):
+            with self.subTest(mostrar=mostrar):
+                self.preparar(efeito=efeito, mostrar_seta=mostrar)
+                self.focar("io.h100.TesteSlides")
+                self.ponteiro(900, 500)
+                self.assertTrue(self.tem_seta(), "sem efeito a seta aparece")
+                self.experimentar()
+                self.assertEqual(self.tem_seta(), mostrar)
+                self.ate(lambda: not self.camada(), "efeito sumir")
+                self.assertTrue(self.tem_seta(), "a seta volta")
+
+    def test_4_seta_no_holofote(self):
+        self.conferir_seta(0)
+
+    def test_4_seta_na_lupa(self):
+        self.conferir_seta(1)
+
+    def test_4_seta_no_laser(self):
+        self.conferir_seta(2)
 
     def test_5_tela_preta_e_clique(self):
         self.preparar()
@@ -328,6 +398,78 @@ class Tela(unittest.TestCase):
         self.app.kill()
         self.app.wait()
         self.ate(lambda: not self.camada(), "limpeza")
+
+    def test_6_bandeja(self):
+        """Uma barra de mentira registra o ícone, lê o menu e clica em cada item."""
+        self.preparar(minutos=20)
+        with self.vigia() as nomes:
+            self.ate(lambda: self.girar() or nomes, "registro ao abrir a barra")
+            nome = nomes[0]
+            self.assertIn("Simulando um H100", str(self.do_icone(nome, "ToolTip")))
+            tamanhos = [(a, b, len(d)) for a, b, d in self.do_icone(nome, "IconPixmap")]
+            self.assertEqual(tamanhos, [(n, n, n * n * 4) for n in (22, 32, 48, 64)])
+            itens = self.menu(nome)
+            self.assertEqual(list(itens), ["Abrir a janela", "Tela preta",
+                                           "Iniciar o tempo (20 min)", "Encerrar"])
+            self.clicar(nome, itens["Tela preta"])
+            self.ate(self.camada, "tela preta pelo menu")
+            self.ate(lambda: "Sair da tela preta" in self.menu(nome), "menu mudar")
+            self.clicar(nome, itens["Tela preta"])
+            self.ate(lambda: not self.camada(), "sair da tela preta")
+            self.clicar(nome, itens["Iniciar o tempo (20 min)"])
+            self.ate(lambda: "Parar o tempo" in self.menu(nome), "tempo correndo")
+            self.assertIn("Faltam 20 min", str(self.do_icone(nome, "ToolTip")))
+            janela = lambda: any(j["app_id"] == NOSSO for j in self.niri("windows"))  # noqa: E731
+            self.assertFalse(janela())
+            self.chamar(nome, "/StatusNotifierItem", "org.kde.StatusNotifierItem", "Activate",
+                        GLib.Variant("(ii)", (0, 0)))
+            self.ate(janela, "clique abre a janela")
+        with self.vigia() as nomes:
+            self.ate(lambda: self.girar() or nomes, "registro quando a barra reinicia")
+            self.clicar(nomes[0], self.menu(nomes[0])["Encerrar"])
+            self.assertEqual(self.app.wait(5), 0)
+
+    @unittest.skipUnless(shutil.which("waybar"), "precisa da Waybar")
+    def test_6_bandeja_na_waybar(self):
+        """Com a barra de verdade: clica no ícone e depois num item do menu."""
+        self.preparar()
+        config = os.path.join(self.casa, "waybar.json")
+        with open(config, "w") as f:
+            json.dump({"layer": "overlay", "position": "bottom", "height": 30,
+                       "modules-right": ["tray"], "tray": {"icon-size": 22}}, f)
+        estilo = os.path.join(self.casa, "waybar.css")
+        with open(estilo, "w") as f:
+            f.write("window { background: #202020; color: #fff; } menu { color: #222; }")
+        barra = self.abrir("waybar", "-c", config, "-s", estilo)
+        self.addCleanup(lambda: (barra.terminate(), barra.wait()))
+
+        def achar():
+            cor = self.foto("waybar", seta=False)
+            return [(x, y) for x in range(900, 1280) for y in range(688, 720)
+                    if cor(x, y) == (0x1C, 0x63, 0xC4)]
+
+        self.ate(achar, "ícone na barra", 15)
+        pontos = achar()
+        x, y = pontos[len(pontos) // 2]
+        self.ponteiro(x, y)
+        time.sleep(1)
+        self.foto("waybar-dica")
+        antes = self.foto("waybar-antes", seta=False)
+        self.botao("SECONDARY")
+        time.sleep(.5)
+        menu = self.foto("waybar-menu", seta=False)
+        mudou = [(a, b) for a in range(900, 1280, 4) for b in range(400, 688, 4)
+                 if antes(a, b) != menu(a, b)]
+        self.assertGreater(len(mudou), 100, "o menu não abriu")
+        self.ponteiro(x - 60, y - 88)  # o segundo item
+        self.foto("waybar-item")
+        self.botao()
+        self.ate(self.camada, "tela preta pelo menu da barra")
+        self.fazer("--fazer", "preta")
+        self.ate(lambda: not self.camada(), "sair da tela preta")
+        self.ponteiro(x, y)
+        self.botao()
+        self.ate(lambda: any(j["app_id"] == NOSSO for j in self.niri("windows")), "janela")
 
     def test_7_funcao_desconhecida(self):
         with self.assertRaises(subprocess.CalledProcessError):

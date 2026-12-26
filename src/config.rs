@@ -11,6 +11,8 @@ pub struct Config {
     pub zoom: f32,
     /// 0xRRGGBB
     pub cor: u32,
+    /// Mostrar a seta do mouse durante um efeito. O nome guardado mudou na 0.3, quando o
+    /// padrão passou a ser esconder.
     pub cursor: bool,
     pub velocidade: u8,
     pub antiperda: bool,
@@ -20,7 +22,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Config {
-            efeito: 0, tamanho: 40, escuridao: 70, zoom: 2.0, cor: 0xFF2020, cursor: true,
+            efeito: 0, tamanho: 40, escuridao: 70, zoom: 2.0, cor: 0xFF2020, cursor: false,
             velocidade: 50, antiperda: false, minutos: 20,
         }
     }
@@ -75,7 +77,7 @@ impl Config {
                 .filter(|v| v.len() == 6)
                 .and_then(|v| u32::from_str_radix(v, 16).ok())
                 .unwrap_or(p.cor),
-            cursor: chave("cursor", p.cursor),
+            cursor: chave("mostrar_seta", p.cursor),
             velocidade: inteiro("velocidade", p.velocidade, 0, 100),
             antiperda: chave("antiperda", p.antiperda),
             minutos: inteiro("minutos", p.minutos, 1, 199),
@@ -85,7 +87,7 @@ impl Config {
     pub fn escrever(&self) -> String {
         format!(
             "{{\n  \"efeito\": {},\n  \"tamanho\": {},\n  \"escuridao\": {},\n  \"zoom\": {:?},\n  \
-             \"cor\": \"#{:06x}\",\n  \"cursor\": {},\n  \"velocidade\": {},\n  \
+             \"cor\": \"#{:06x}\",\n  \"mostrar_seta\": {},\n  \"velocidade\": {},\n  \
              \"antiperda\": {},\n  \"minutos\": {}\n}}\n",
             self.efeito, self.tamanho, self.escuridao, self.zoom, self.cor, self.cursor,
             self.velocidade, self.antiperda, self.minutos

@@ -1,5 +1,6 @@
 //! O serviço: junta o aparelho, a janela, os efeitos na tela e os pedidos por comando.
 
+use crate::bandeja::{Bandeja, Estado, Pedido as DaBandeja};
 use crate::config::Config;
 use crate::controle::{Controle, Evento as Aviso, Resposta, EFEITOS, LUPA};
 use crate::desenho::{alcance, efeito, opaca, raio, ret, Fontes, Imagem, Lado, Ret, Tela};
@@ -233,6 +234,8 @@ pub struct App {
     porta: Option<Porta>,
     erro_usb: bool,
     ouvido: UnixListener,
+    /// None sem D-Bus na sessão: o aplicativo funciona igual, só que sem ícone.
+    bandeja: Option<Bandeja>,
 
     cena: Option<Cena>,
     passos: u32,
@@ -262,7 +265,7 @@ impl App {
             fontes: Fontes::novas(), ponteiro: 0, cursor: 0, teclado: 0, mouse_em: 0, entrada: 0,
             janela_com_foco: false, shift: false, janela: Janela::default(),
             visao: Visao::default(), config, controle: Controle::default(), simulador: None,
-            porta: None, erro_usb: false, ouvido, cena: None, passos: 0, copias: vec![],
+            porta: None, erro_usb: false, ouvido, bandeja: Bandeja::abrir().ok(), cena: None, passos: 0, copias: vec![],
             teclas_indo: vec![], recado: None, foto_em: None, teste_ate: None, tecla_em: None,
             salvar_em: None, passo_em: agora, procurar_em: agora, inicio: agora, sair: false,
         };
@@ -314,14 +317,20 @@ impl App {
             });
             let ate = proximo.into_iter().flatten().chain(fim_do_aviso).min().unwrap();
             let falta = ate.saturating_duration_since(Instant::now()).as_millis() as i32 + 1;
-            let mut fds = vec![self.wl.fd(), self.ouvido.as_raw_fd()];
-            fds.extend(self.porta.as_ref().map(|p| p.fd()));
+            // O sistema pula os que valem -1.
+            let fds = [
+                self.wl.fd(), self.ouvido.as_raw_fd(), self.porta.as_ref().map_or(-1, |p| p.fd()),
+                self.bandeja.as_ref().map_or(-1, |b| b.fd()),
+            ];
             let prontos = sistema::esperar(&fds, falta)?;
-            if prontos.get(2) == Some(&true) {
+            if prontos[2] {
                 self.ler_aparelho();
             }
             if prontos[1] {
                 self.ouvir();
+            }
+            if prontos[3] {
+                self.ler_bandeja();
             }
             if prontos[0] {
                 self.wl.receber()?;
@@ -346,6 +355,26 @@ impl App {
                 self.atender(p);
                 let _ = (&s).write_all(b"ok\n");
             }
+        }
+    }
+
+    fn ler_bandeja(&mut self) {
+        let pedidos = match self.bandeja.as_mut().map(Bandeja::atender) {
+            Some(Ok(p)) => p,
+            Some(Err(_)) => {
+                self.bandeja = None; // o D-Bus fechou
+                return;
+            }
+            None => return,
+        };
+        for p in pedidos {
+            let fazer = match p {
+                DaBandeja::Abrir => None,
+                DaBandeja::Preta => Some("preta"),
+                DaBandeja::Tempo => Some("tempo"),
+                DaBandeja::Encerrar => Some("encerrar"),
+            };
+            self.atender(Pedido { fazer: fazer.map(String::from), ..Pedido::default() });
         }
     }
 
@@ -556,6 +585,17 @@ impl App {
         }
         if self.g.camadas != 0 && self.g.copiador == 0 {
             faltas.push("usar a lupa");
+        }
+        let estado = Estado {
+            situacao: situacao.into(),
+            ligado: c.online,
+            bateria_fraca: c.bateria_fraca,
+            preta: c.preta,
+            faltam: c.alarme_ligado().then(|| c.minutos_restantes(agora)),
+            minutos: self.config.minutos,
+        };
+        if self.bandeja.as_mut().is_some_and(|b| b.mostrar(estado).is_err()) {
+            self.bandeja = None;
         }
         let v = Visao {
             config: self.config.clone(),

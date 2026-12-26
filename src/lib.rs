@@ -2,8 +2,10 @@
 //! de terceiros.
 
 pub mod app;
+pub mod bandeja;
 pub mod config;
 pub mod controle;
+pub mod dbus;
 pub mod desenho;
 pub mod fonte;
 pub mod instalar;

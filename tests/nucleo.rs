@@ -383,7 +383,7 @@ fn receptor_retirado() {
 #[test]
 fn preferencias_vao_e_voltam() {
     let c = Config {
-        efeito: 2, tamanho: 66, escuridao: 85, zoom: 2.75, cor: 0x00D020, cursor: false,
+        efeito: 2, tamanho: 66, escuridao: 85, zoom: 2.75, cor: 0x00D020, cursor: true,
         velocidade: 5, antiperda: true, minutos: 199,
     };
     assert_eq!(Config::ler(&c.escrever()), c);
@@ -394,9 +394,16 @@ fn preferencias_estragadas_viram_o_padrao() {
     for t in ["", "{", "[]", "{\"efeito\":", "{\"cor\": \"#zz\", \"zoom\": null, \"minutos\": \"\"}"] {
         assert_eq!(Config::ler(t), Config::default(), "{t}");
     }
-    let c = Config::ler(r##"{"efeito": 9, "zoom": 3, "cor": "#é12", "tamanho": -4, "cursor": false}"##);
-    let certo = Config { efeito: 2, zoom: 3.0, tamanho: 0, cursor: false, ..Config::default() };
+    let c = Config::ler(r##"{"efeito": 9, "zoom": 3, "cor": "#é12", "tamanho": -4, "mostrar_seta": true}"##);
+    let certo = Config { efeito: 2, zoom: 3.0, tamanho: 0, cursor: true, ..Config::default() };
     assert_eq!(c, certo);
+}
+
+#[test]
+fn seta_escondida_mesmo_vindo_da_versao_antiga() {
+    assert!(!Config::default().cursor);
+    // A 0.2 guardava "cursor": true sem a pessoa ter escolhido.
+    assert!(!Config::ler(r#"{"cursor": true}"#).cursor);
 }
 
 #[test]

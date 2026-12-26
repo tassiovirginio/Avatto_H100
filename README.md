@@ -38,6 +38,21 @@ Sem o aparelho por perto? Clique em **Simular** para experimentar tudo.
 
 Passar slides funciona mesmo com o aplicativo fechado: o receptor age como um teclado.
 
+## Ícone na barra
+
+![Menu do ícone na barra](telas/bandeja.png)
+
+- **Clique:** abre a janela. **Botão direito:** abrir, tela preta, tempo e encerrar.
+- **Ao passar o mouse:** situação do passador, bateria fraca e minutos restantes.
+- **Cor:** azul conectado, cinza desconectado, laranja com bateria fraca.
+
+O Niri não tem bandeja própria: o ícone aparece em uma barra que tenha, como a Waybar com o
+módulo `tray`. Sem ela, o aplicativo funciona igual, só que sem ícone.
+
+## Seta do mouse
+
+Ela some enquanto um efeito aparece. Para mostrar, ligue "Mostrar a seta do mouse" na aba Efeitos.
+
 ## Atalhos no Niri (opcional)
 
 No `~/.config/niri/config.kdl`, dentro de `binds`:
@@ -88,9 +103,9 @@ O programa fica em `target/release/h100-apresentador`.
 
 ## Testes
 
-- `cargo test --release`: protocolo, regras, desenho e instalação, sem tela.
+- `cargo test --release`: protocolo, regras, desenho, ícone e instalação, sem tela.
 - `python3 testes/test_tela.py`: abre um Niri isolado. Só este teste precisa de gnome-shell,
-  niri, grim e GTK 4 para Python.
+  niri, grim e GTK 4 para Python. Com a Waybar instalada, testa também o ícone nela.
 
 As letras são da família Noto Sans, licença em `dados/LICENCA-LETRAS.txt`.
 
