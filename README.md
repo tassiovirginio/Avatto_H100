@@ -122,7 +122,7 @@ Para abrir junto com o Niri, ligue "Abrir junto com o computador" na aba Aparelh
 
 ## Limitações
 
-- **Nunca foi testado com um H100 real.** As mensagens vêm da leitura do programa oficial.
+- **Funcionou com um H100 real**, em teste feito pelo autor do projeto. As mensagens vêm da leitura do programa oficial.
 - A lupa, o desfoque e o borrão usam uma foto da tela tirada ao abrir: um vídeo fica parado neles.
 - Grifos e borrões ficam presos à tela, não ao slide: limpe antes de passar para o próximo.
 - O borrão mostra o trecho original até você terminar de arrastar. Esconda antes de compartilhar.

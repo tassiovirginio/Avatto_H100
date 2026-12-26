@@ -2,7 +2,7 @@
 
 Fatos obtidos lendo o programa oficial (Windows 1.0.0.9 e a versão de Mac), sem executá-lo,
 para que os dois possam funcionar juntos. Nenhum código do fabricante foi copiado.
-**Ainda não foi conferido com um H100 real.**
+**O aplicativo funcionou com um H100 real**, mas as mensagens não foram conferidas uma a uma.
 
 Receptor USB `0c45:8101`, página de uso HID `0xFF00`. Páginas e mouse chegam por interfaces
 comuns de teclado (PageUp/PageDown) e mouse; o resto passa pelas mensagens abaixo.
