@@ -7,9 +7,7 @@ Escrito em Rust. É um arquivo só: não precisa instalar biblioteca nem outro p
 
 ![Janela do aplicativo, com os botões de slides e o tempo](telas/aba-apresentar.png)
 
-| Holofote | Lupa |
-|---|---|
-| ![Holofote sobre um slide](telas/holofote.png) | ![Lupa sobre um slide](telas/lupa.png) |
+![Os efeitos sobre um slide](telas/efeitos.png)
 
 ## Instalar
 
@@ -38,11 +36,46 @@ Sem o aparelho por perto? Clique em **Simular** para experimentar tudo.
 
 Passar slides funciona mesmo com o aplicativo fechado: o receptor age como um teclado.
 
+## Efeitos
+
+Na aba **Efeitos**, cada um tem uma caixinha para ligar ou desligar. Clique no nome para ajustar.
+
+![Lista de efeitos com caixinhas de marcar](telas/aba-efeitos.png)
+
+**Do ponteiro.** Segure o círculo para usar. O clique duplo passa só pelos marcados.
+
+| Efeito | O que faz |
+|---|---|
+| Holofote | escurece a tela e deixa um círculo aceso |
+| Lupa | aumenta o que está sob o ponteiro |
+| Laser | um ponto de luz |
+| Faixa de leitura | deixa acesa só a linha na altura do ponteiro |
+| Laser com rastro | ponto de luz com uma cauda que some em menos de 1 segundo |
+| Tinta que some | risca, e o traço some em 4 segundos |
+| Holofote retangular | como o holofote, em forma de caixa |
+| Holofote com desfoque | embaça o resto da tela |
+| Anel de destaque | um aro em volta do ponto, com uma onda ao abrir ou clicar |
+| Cortina | cobre o slide do ponteiro para baixo |
+
+**De tela.** Ligue pela aba Apresentar, pelo ícone na barra ou por um atalho.
+
+| Efeito | O que faz | Para sair |
+|---|---|---|
+| Marca-texto | grifa por cima do slide; o grifo fica | botão direito |
+| Quadro branco | folha com grade para riscar | botão direito |
+| Tela branca | como a tela preta, só que clara | clique |
+| Contagem da pausa | relógio grande, de 1 a 60 minutos | clique |
+| Borrão de privacidade | arraste para esconder um trecho | botão direito cancela |
+
+- **Riscar:** segure o botão esquerdo do mouse ou o círculo do H100.
+- **Apagar:** o botão do meio limpa enquanto você risca. "Limpar riscos" apaga grifos e borrões.
+- **Sair com o H100:** segure o botão de cima.
+
 ## Ícone na barra
 
 ![Menu do ícone na barra](telas/bandeja.png)
 
-- **Clique:** abre a janela. **Botão direito:** abrir, tela preta, tempo e encerrar.
+- **Clique:** abre a janela. **Botão direito:** abrir, tela preta, efeitos de tela, tempo e encerrar.
 - **Ao passar o mouse:** situação do passador, bateria fraca e minutos restantes.
 - **Cor:** azul conectado, cinza desconectado, laranja com bateria fraca.
 
@@ -60,9 +93,12 @@ No `~/.config/niri/config.kdl`, dentro de `binds`:
 ```
 Mod+F9  { spawn "h100-apresentador" "--fazer" "preta"; }
 Mod+F10 { spawn "h100-apresentador" "--fazer" "tempo"; }
+Mod+F11 { spawn "h100-apresentador" "--fazer" "marcar"; }
+Mod+F12 { spawn "h100-apresentador" "--fazer" "limpar"; }
 ```
 
-Funções: `proximo`, `anterior`, `iniciar`, `sair`, `preta`, `tempo`, `testar`, `encerrar`.
+Funções: `proximo`, `anterior`, `iniciar`, `sair`, `preta`, `tempo`, `testar`, `encerrar`,
+`marcar`, `quadro`, `branca`, `contagem`, `borrao`, `limpar`.
 Se o comando não for achado, use o caminho completo `~/.local/bin/h100-apresentador`.
 
 Para abrir junto com o Niri, ligue "Abrir junto com o computador" na aba Aparelho ou use
@@ -71,7 +107,9 @@ Para abrir junto com o Niri, ligue "Abrir junto com o computador" na aba Aparelh
 ## Limitações
 
 - **Nunca foi testado com um H100 real.** As mensagens vêm da leitura do programa oficial.
-- A lupa aumenta uma foto da tela tirada ao abrir: um vídeo fica parado dentro dela.
+- A lupa, o desfoque e o borrão usam uma foto da tela tirada ao abrir: um vídeo fica parado neles.
+- Grifos e borrões ficam presos à tela, não ao slide: limpe antes de passar para o próximo.
+- O borrão mostra o trecho original até você terminar de arrastar. Esconda antes de compartilhar.
 - Enquanto um efeito aparece, os cliques não chegam aos slides.
 - Não funciona no GNOME, que não permite desenhar por cima das janelas desse jeito.
   Sway, Hyprland e KDE aceitam o mesmo recurso, mas não foram testados.

@@ -175,9 +175,10 @@ class Tela(unittest.TestCase):
     def camada(self):
         return any(c["namespace"] == "h100-efeitos" for c in self.niri("layers"))
 
-    def ponteiro(self, x, y):
+    @classmethod
+    def ponteiro(cls, x, y):
         for d in (1, 0):  # dois passos: sempre há movimento
-            self.js("global.t.notify_absolute_motion("
+            cls.js("global.t.notify_absolute_motion("
                     f"imports.gi.GLib.get_monotonic_time(), {x + d}, {y}), 1")
         time.sleep(.1)
 
@@ -228,10 +229,51 @@ class Tela(unittest.TestCase):
         self.chamar(nome, "/MenuBar", MENU, "Event",
                     GLib.Variant("(isvu)", (item, "clicked", GLib.Variant("i", 0), 0)))
 
-    def botao(self, qual="PRIMARY"):
+    @classmethod
+    def tecla_do_mouse(cls, estado, qual="PRIMARY"):
+        cls.js("global.t.notify_button(imports.gi.GLib.get_monotonic_time(), "
+                f"imports.gi.Clutter.BUTTON_{qual}, imports.gi.Clutter.ButtonState.{estado}), 1")
+
+    @classmethod
+    def botao(cls, qual="PRIMARY"):
         for e in ("PRESSED", "RELEASED"):
-            self.js("global.t.notify_button(imports.gi.GLib.get_monotonic_time(), "
-                    f"imports.gi.Clutter.BUTTON_{qual}, imports.gi.Clutter.ButtonState.{e}), 1")
+            cls.tecla_do_mouse(e, qual)
+
+    def arrastar(self, *pontos):
+        """Aperta no primeiro ponto, passa pelos outros e solta no último."""
+        self.ponteiro(*pontos[0])
+        self.tecla_do_mouse("PRESSED")
+        for (ax, ay), (bx, by) in zip(pontos, pontos[1:]):
+            for i in range(1, 9):
+                self.js("global.t.notify_absolute_motion(imports.gi.GLib.get_monotonic_time(), "
+                        f"{ax + (bx - ax) * i / 8}, {ay + (by - ay) * i / 8}), 1")
+                time.sleep(.015)
+        self.tecla_do_mouse("RELEASED")
+
+    def bordas(self, cor, area=(240, 180, 420, 280)):
+        """Quantas passagens bruscas de claro para escuro: é o que torna a letra legível."""
+        x0, y0, x1, y1 = area
+        return sum(abs(cor(x, y)[1] - cor(x + 1, y)[1]) > 90
+                   for x in range(x0, x1) for y in range(y0, y1))
+
+    def comecar(self, **prefs):
+        """Slides na frente, ponteiro longe do texto; devolve o slide limpo."""
+        self.preparar(**prefs)
+        self.focar("io.h100.TesteSlides")
+        self.ponteiro(900, 500)
+        limpa = self.foto("slides", seta=False)
+        self.assertGreater(self.bordas(limpa), 100)
+        return limpa
+
+    def guardado(self):
+        with open(os.path.join(self.casa, "config/h100-apresentador/config.json")) as f:
+            return json.load(f)
+
+    def abrir_janela(self):
+        self.fazer()
+        self.ate(lambda: any(j["app_id"] == NOSSO for j in self.niri("windows")), "janela")
+        self.focar(NOSSO)
+        time.sleep(.3)
 
     def fazer(self, *opcoes):
         self.rodar(APP, *opcoes)
@@ -380,6 +422,238 @@ class Tela(unittest.TestCase):
     def test_4_seta_no_laser(self):
         self.conferir_seta(2)
 
+    def test_a_faixa(self):
+        self.comecar(efeito=3)
+        self.ponteiro(330, 230)
+        self.experimentar()
+        cor = self.foto("faixa")
+        for x in (20, 640, 1260):
+            self.claro(cor(x, 262))
+        self.assertLess(max(cor(1000, 600)), 100)
+        self.assertLess(max(cor(330, 60)), 100)
+        self.ponteiro(330, 600)  # acompanha a altura
+        cor = self.foto("faixa-desceu")
+        self.claro(cor(1000, 600))
+        self.assertLess(max(cor(1260, 262)), 100)
+        self.ate(lambda: not self.camada(), "efeito sumir")
+
+    def test_a_laser_com_rastro(self):
+        limpa = self.comecar(efeito=4, cor="#ff0000", velocidade=50)
+        self.experimentar()
+        self.ponteiro(700, 600)
+        for x in range(700, 1001, 20):
+            self.js("global.t.notify_absolute_motion("
+                    f"imports.gi.GLib.get_monotonic_time(), {x}, 600), 1")
+            time.sleep(.01)
+        caminho = os.path.join(self.fotos, "rastro.png")
+        self.rodar("grim", caminho)  # logo, antes de a cauda sumir
+        p = GdkPixbuf.Pixbuf.new_from_file(caminho)
+        d, passo, n = p.get_pixels(), p.get_rowstride(), p.get_n_channels()
+        cauda = [d[600 * passo + x * n + 1] for x in range(720, 861, 20)]
+        self.assertLess(max(cauda), 250)
+        self.assertGreater(cauda[0], cauda[-1], "a cauda clareia para trás")
+        time.sleep(.8)
+        cor = self.foto("rastro-sumiu")
+        self.assertEqual(cor(840, 600), limpa(840, 600))
+        self.assertLess(cor(1003, 603)[1], 150)  # o ponto continua
+        self.ate(lambda: not self.camada(), "efeito sumir")
+
+    def test_a_tinta_que_some(self):
+        limpa = self.comecar(efeito=5, cor="#ff0000")
+        self.experimentar()
+        self.arrastar((700, 600), (1000, 600))
+        cor = self.foto("tinta", seta=False)
+        self.assertGreater(cor(850, 600)[0], 200)
+        self.assertLess(cor(850, 600)[1], 60)
+        self.ate(lambda: not self.camada(), "tinta e efeito sumirem", 12)
+        self.assertEqual(self.foto("tinta-sumiu", seta=False)(850, 600), limpa(850, 600))
+
+    def test_b_caixa(self):
+        self.comecar(efeito=6)
+        self.experimentar()
+        cor = self.foto("caixa", seta=False)
+        self.claro(cor(900, 500))
+        self.claro(cor(1000, 450))  # canto que um círculo não alcança
+        self.assertLess(max(cor(900, 680)), 100)
+        self.assertLess(max(cor(330, 280)), 100)
+        self.ate(lambda: not self.camada(), "efeito sumir")
+
+    def test_b_desfoque(self):
+        limpa = self.comecar(efeito=7)
+        self.experimentar()
+        fora = self.foto("desfoque", seta=False)
+        self.assertEqual(self.bordas(fora), 0, "o texto em volta fica ilegível")
+        self.claro(fora(900, 500))
+        self.ponteiro(330, 230)
+        dentro = self.foto("desfoque-no-texto", seta=False)
+        meio = (290, 190, 370, 270)
+        self.assertGreater(self.bordas(limpa, meio), 50)
+        self.assertEqual(self.bordas(dentro, meio), self.bordas(limpa, meio))
+        self.ate(lambda: not self.camada(), "efeito sumir")
+
+    def test_b_anel(self):
+        limpa = self.comecar(efeito=8, cor="#ff0000", tamanho=40)
+        self.experimentar()
+        cor = self.foto("anel-onda", seta=False)
+        time.sleep(1)
+        cor = self.foto("anel", seta=False)
+        vermelhos = [x for x in range(900, 1100) if cor(x, 500)[0] > 200 and cor(x, 500)[1] < 80]
+        self.assertTrue(vermelhos, "o anel aparece")
+        self.assertLess(vermelhos[-1] - vermelhos[0], 12, "é um aro, não um disco")
+        for ponto in ((900, 500), (1200, 600), (330, 280), (250, 200)):
+            self.assertEqual(cor(*ponto), limpa(*ponto))
+        self.ate(lambda: not self.camada(), "efeito sumir")
+
+    def test_b_cortina(self):
+        self.comecar(efeito=9)
+        self.ponteiro(900, 400)
+        self.experimentar()
+        cor = self.foto("cortina")
+        self.claro(cor(1000, 380))
+        self.assertLess(max(cor(1000, 420)), 60)
+        self.ponteiro(900, 650)
+        cor = self.foto("cortina-desceu")
+        self.claro(cor(1000, 600))
+        self.assertLess(max(cor(1000, 700)), 60)
+        self.ate(lambda: not self.camada(), "efeito sumir")
+
+    def test_c_marca_texto(self):
+        limpa = self.comecar(cor="#ffd000")
+        self.fazer("--fazer", "marcar")
+        self.ate(self.camada, "marca-texto")
+        self.arrastar((240, 230), (420, 230))
+        self.arrastar((700, 600), (1000, 600))
+        cor = self.foto("marca-texto", seta=False)
+        r, g, b = cor(850, 600)
+        self.assertGreater(min(r, g), 180)
+        self.assertLess(b, 200)
+        self.assertGreater(self.bordas(cor), 50, "o texto continua legível")
+        self.botao("SECONDARY")  # guarda a caneta; o grifo fica
+        cor = self.foto("marca-texto-ficou", seta=False)
+        self.assertEqual(cor(850, 600), (r, g, b))
+        self.assertTrue(self.camada())
+        # Com o grifo na tela o mouse atravessa: dá para usar a janela por baixo.
+        self.abrir_janela()
+        antes = self.foto("grifo-janela", seta=False)
+        self.ponteiro(640, 26)
+        self.botao()
+        self.ponteiro(30, 700)
+        depois = self.foto("grifo-janela-efeitos", seta=False)
+        self.assertGreater(sum(antes(x, y) != depois(x, y) for x in range(360, 920, 7)
+                               for y in range(60, 720, 7)), 300)
+        self.fazer("--fazer", "limpar")
+        self.ate(lambda: not self.camada(), "limpar")
+        self.focar("io.h100.TesteSlides")
+        self.assertEqual(self.foto("limpo", seta=False)(850, 600), limpa(850, 600))
+
+    def test_c_quadro_branco(self):
+        limpa = self.comecar(cor="#0000ff")
+        self.fazer("--fazer", "quadro")
+        self.ate(self.camada, "quadro")
+        vazio = self.foto("quadro-vazio", seta=False)
+        self.assertEqual(self.bordas(vazio), 0, "o slide não aparece")
+        self.assertGreater(min(vazio(x, y)[0] for x in range(300, 400) for y in range(300, 400)), 200)
+        self.arrastar((500, 200), (700, 400), (900, 200))
+        riscado = self.foto("quadro", seta=False)
+        self.assertLess(riscado(600, 300)[0], 60)
+        self.botao("SECONDARY")
+        self.ate(lambda: not self.camada(), "sair do quadro")
+        self.assertEqual(self.foto("voltou", seta=False)(600, 300), limpa(600, 300))
+        self.fazer("--fazer", "quadro")
+        self.ate(self.camada, "quadro de novo")
+        self.assertLess(self.foto("quadro-de-novo", seta=False)(600, 300)[0], 60)
+        self.botao("MIDDLE")
+        self.assertGreater(self.foto("quadro-limpo", seta=False)(600, 300)[0], 200)
+        self.fazer("--fazer", "quadro")
+        self.ate(lambda: not self.camada(), "atalho fecha")
+
+    def test_c_tela_branca(self):
+        self.comecar()
+        self.fazer("--fazer", "branca")
+        self.ate(self.camada, "tela branca")
+        cor = self.foto("branca", seta=False)
+        self.assertEqual({cor(x, y) for x in range(5, 1280, 90) for y in range(5, 720, 90)},
+                         {(255, 255, 255)})
+        self.botao()
+        self.ate(lambda: not self.camada(), "clique sai da tela branca")
+
+    def test_c_contagem(self):
+        self.comecar(pausa=1)
+        self.fazer("--fazer", "contagem")
+        self.ate(self.camada, "contagem")
+        fotos = [self.foto("contagem", seta=False)]
+        time.sleep(1.5)
+        fotos.append(self.foto("contagem-andou", seta=False))
+        pontos = [(x, y) for x in range(200, 1080, 5) for y in range(150, 570, 5)]
+        self.assertGreater(sum(fotos[0](*p) != fotos[1](*p) for p in pontos), 20)
+        self.botao()
+        self.ate(lambda: not self.camada(), "clique sai da contagem")
+
+    def test_c_borrao(self):
+        """O que foi escondido não pode aparecer nem na lupa, que fotografa a tela."""
+        self.comecar(efeito=1, zoom=2)
+        self.fazer("--fazer", "borrao")
+        self.ate(self.camada, "borrão")
+        self.arrastar((200, 150), (460, 310))
+        self.botao("SECONDARY")
+        cor = self.foto("borrao", seta=False)
+        self.assertEqual(self.bordas(cor, (205, 155, 455, 305)), 0)
+        self.assertTrue(self.camada())
+        self.ponteiro(330, 230)
+        self.experimentar()
+        cor = self.foto("borrao-lupa", seta=False)
+        self.assertLess(min(cor(330 + 135 + d, 230)[0] for d in range(-6, 7)), 200, "a lente")
+        self.assertEqual(self.bordas(cor, (250, 150, 410, 310)), 0)
+        time.sleep(5)
+        cor = self.foto("borrao-depois", seta=False)
+        self.assertEqual(self.bordas(cor, (205, 155, 455, 305)), 0)
+        self.fazer("--fazer", "limpar")
+        self.ate(lambda: not self.camada(), "limpar")
+
+    def test_d_caixas_de_marcar(self):
+        """Clica de verdade nas caixinhas: só o que ficou marcado entra no clique duplo."""
+        self.preparar(efeito=0)
+        self.abrir_janela()
+        self.ponteiro(640, 26)
+        self.botao()
+        time.sleep(.3)
+        coluna, linha = (383, 667), (346, 392, 438, 484, 530)
+        for i in range(10):
+            if i not in (2, 8):  # ficam o laser e o anel
+                self.ponteiro(coluna[i % 2], linha[i // 2])
+                self.botao()
+        self.ponteiro(30, 700)
+        self.foto("caixas")
+        self.ate(lambda: self.guardado().get("desativados")
+                 == "holofote lupa faixa rastro tinta caixa desfoque cortina", "guardar")
+        self.assertIn(self.guardado()["efeito"], (2, 8), "passou para um marcado")
+        self.ponteiro(520, 26)
+        self.botao()
+        time.sleep(.3)
+        vistos = [self.guardado()["efeito"]]
+        for _ in range(3):
+            self.ponteiro(829, 547)  # "Clique duplo"
+            self.botao()
+            self.ate(lambda: self.guardado()["efeito"] != vistos[-1], "trocar de efeito")
+            vistos.append(self.guardado()["efeito"])
+            time.sleep(.5)
+        self.assertEqual(sorted(set(vistos)), [2, 8])
+        self.assertEqual(vistos[0], vistos[2])
+
+    def test_d_nada_marcado(self):
+        self.preparar(desativados="holofote lupa laser faixa rastro tinta caixa desfoque anel "
+                                  "cortina marcar quadro branca contagem borrao")
+        # Em rajada: um aviso fecha enquanto o ambiente ainda responde ao anterior.
+        for pedido in ("testar", "marcar", "quadro", "branca", "contagem", "borrao") * 3:
+            self.fazer("--fazer", pedido)
+        time.sleep(.5)
+        self.foto("nada-marcado")
+        self.assertIsNone(self.app.poll())
+        self.fazer("--fazer", "preta")  # o resto continua funcionando
+        self.ate(self.camada, "tela preta")
+        self.assertEqual(self.foto("preta-sem-efeitos", seta=False)(640, 100), (0, 0, 0))
+        self.fazer("--fazer", "preta")
+
     def test_5_tela_preta_e_clique(self):
         self.preparar()
         self.fazer("--fazer", "preta")
@@ -409,8 +683,14 @@ class Tela(unittest.TestCase):
             tamanhos = [(a, b, len(d)) for a, b, d in self.do_icone(nome, "IconPixmap")]
             self.assertEqual(tamanhos, [(n, n, n * n * 4) for n in (22, 32, 48, 64)])
             itens = self.menu(nome)
-            self.assertEqual(list(itens), ["Abrir a janela", "Tela preta",
-                                           "Iniciar o tempo (20 min)", "Encerrar"])
+            self.assertEqual(list(itens), [
+                "Abrir a janela", "Tela preta", "Marca-texto", "Quadro branco", "Tela branca",
+                "Contagem da pausa", "Borrão de privacidade", "Iniciar o tempo (20 min)", "Encerrar"])
+            self.clicar(nome, itens["Tela branca"])
+            self.ate(self.camada, "tela branca pelo menu")
+            self.ate(lambda: any(n.startswith("Sair: ") for n in self.menu(nome)), "menu mudar")
+            self.clicar(nome, itens["Tela branca"])
+            self.ate(lambda: not self.camada(), "sair da tela branca")
             self.clicar(nome, itens["Tela preta"])
             self.ate(self.camada, "tela preta pelo menu")
             self.ate(lambda: "Sair da tela preta" in self.menu(nome), "menu mudar")
@@ -432,7 +712,7 @@ class Tela(unittest.TestCase):
     @unittest.skipUnless(shutil.which("waybar"), "precisa da Waybar")
     def test_6_bandeja_na_waybar(self):
         """Com a barra de verdade: clica no ícone e depois num item do menu."""
-        self.preparar()
+        self.preparar(desativados="marcar quadro branca contagem borrao")
         config = os.path.join(self.casa, "waybar.json")
         with open(config, "w") as f:
             json.dump({"layer": "overlay", "position": "bottom", "height": 30,
@@ -475,6 +755,15 @@ class Tela(unittest.TestCase):
         with self.assertRaises(subprocess.CalledProcessError):
             self.fazer("--fazer", "voar")
 
+    def test_7_liga_e_desliga_em_rajada(self):
+        """Fechar um efeito no instante em que ele abre não pode derrubar o aplicativo."""
+        self.preparar(pausa=1)
+        for pedido in ("branca", "marcar", "quadro", "contagem", "borrao", "preta", "testar") * 3:
+            self.fazer("--fazer", pedido)
+            self.fazer("--fazer", pedido)
+        time.sleep(.5)
+        self.assertIsNone(self.app.poll())
+
     def test_8_abas(self):
         self.preparar(efeito=0)
         self.fazer()
@@ -482,10 +771,15 @@ class Tela(unittest.TestCase):
         self.focar(NOSSO)
         fotos = [self.foto("aba-apresentar")]
         for x, nome in ((640, "efeitos"), (760, "aparelho")):
-            self.ponteiro(x, 26)
-            self.botao()
-            self.ponteiro(30, 700)
-            fotos.append(self.foto("aba-" + nome))
+            # Parada, a sessão aninhada junta os movimentos e perde o clique: insiste.
+            for _ in range(5):
+                self.ponteiro(x, 30)
+                self.foto("aba-" + nome)
+                self.botao()
+                nova = self.foto("aba-" + nome)
+                if nova(x - 50, 40) != (255, 255, 255):
+                    break
+            fotos.append(nova)
         pontos = [(x, y) for x in range(360, 920, 7) for y in range(60, 720, 7)]
         for a, b in ((0, 1), (1, 2)):
             self.assertGreater(sum(fotos[a](*p) != fotos[b](*p) for p in pontos), 300)

@@ -6,7 +6,81 @@ use std::time::{Duration, Instant};
 pub const HOLOFOTE: u8 = 0;
 pub const LUPA: u8 = 1;
 pub const LASER: u8 = 2;
-pub const EFEITOS: [&str; 3] = ["Holofote", "Lupa", "Laser"];
+pub const FAIXA: u8 = 3;
+pub const RASTRO: u8 = 4;
+pub const TINTA: u8 = 5;
+pub const CAIXA: u8 = 6;
+pub const DESFOQUE: u8 = 7;
+pub const ANEL: u8 = 8;
+pub const CORTINA: u8 = 9;
+/// Os efeitos do ponteiro, na ordem do clique duplo. O número é o guardado nas preferências.
+pub const EFEITOS: [&str; 10] = [
+    "Holofote", "Lupa", "Laser", "Faixa de leitura", "Laser com rastro", "Tinta que some",
+    "Holofote retangular", "Holofote com desfoque", "Anel de destaque", "Cortina",
+];
+/// Todos os efeitos do ponteiro marcados: um bit para cada.
+pub const TODOS: u16 = (1 << EFEITOS.len()) - 1;
+
+/// Efeitos de tela, ligados por atalho, pelo ícone ou pela janela.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Apoio {
+    Marcar,
+    Quadro,
+    Branca,
+    Contagem,
+    Borrao,
+}
+
+pub const APOIOS: [Apoio; 5] =
+    [Apoio::Marcar, Apoio::Quadro, Apoio::Branca, Apoio::Contagem, Apoio::Borrao];
+pub const TODOS_OS_APOIOS: u8 = (1 << APOIOS.len()) - 1;
+
+impl Apoio {
+    pub fn nome(self) -> &'static str {
+        match self {
+            Apoio::Marcar => "Marca-texto",
+            Apoio::Quadro => "Quadro branco",
+            Apoio::Branca => "Tela branca",
+            Apoio::Contagem => "Contagem da pausa",
+            Apoio::Borrao => "Borrão de privacidade",
+        }
+    }
+
+    /// O nome em `--fazer` e nas preferências.
+    pub fn funcao(self) -> &'static str {
+        match self {
+            Apoio::Marcar => "marcar",
+            Apoio::Quadro => "quadro",
+            Apoio::Branca => "branca",
+            Apoio::Contagem => "contagem",
+            Apoio::Borrao => "borrao",
+        }
+    }
+
+    pub fn bit(self) -> u8 {
+        1 << self as u8
+    }
+
+    /// Segurar o círculo ou o botão do mouse desenha, em vez de abrir o efeito do ponteiro.
+    pub fn desenha(self) -> bool {
+        matches!(self, Apoio::Marcar | Apoio::Quadro | Apoio::Borrao)
+    }
+}
+
+/// O próximo efeito marcado depois de `atual`. Sem nenhum marcado, fica no mesmo.
+pub fn proximo_efeito(marcados: u16, atual: u8) -> u8 {
+    let n = EFEITOS.len() as u8;
+    (1..=n).map(|i| (atual + i) % n).find(|e| marcados >> e & 1 == 1).unwrap_or(atual)
+}
+
+/// O aparelho só conhece três efeitos: manda o mais parecido.
+fn no_aparelho(efeito: u8) -> u8 {
+    match efeito {
+        LUPA => LUPA,
+        LASER | RASTRO | TINTA => LASER,
+        _ => HOLOFOTE,
+    }
+}
 
 /// Tempo sem mensagem até considerar o passador desligado.
 const SEM_SINAL: Duration = Duration::from_secs(3);
@@ -28,12 +102,15 @@ pub enum Evento {
 
 pub struct Controle {
     pub efeito: u8,
+    /// Um bit para cada efeito que entra no clique duplo.
+    pub marcados: u16,
     pub tamanho: u8,
     pub velocidade: u8,
     pub antiperda: bool,
     pub aberto: bool,
     pub fixo: bool,
     pub preta: bool,
+    pub apoio: Option<Apoio>,
     pub bateria_fraca: bool,
     pub vibrar: bool,
     pub receptor: bool,
@@ -51,8 +128,8 @@ pub struct Controle {
 impl Default for Controle {
     fn default() -> Self {
         Controle {
-            efeito: HOLOFOTE, tamanho: 40, velocidade: 50, antiperda: false, aberto: false,
-            fixo: false, preta: false, bateria_fraca: false, vibrar: false, receptor: false,
+            efeito: HOLOFOTE, marcados: TODOS, tamanho: 40, velocidade: 50, antiperda: false, aberto: false,
+            fixo: false, preta: false, apoio: None, bateria_fraca: false, vibrar: false, receptor: false,
             online: false, eventos: vec![], fim: None, ultimos: None, visto: None,
             proximo_bipe: None, mascara: 0x21,
         }
@@ -73,8 +150,7 @@ impl Controle {
             p::CHAMADA => Some(self.resposta(agora)),
             p::TELA_PRETA => {
                 let estava_fixo = self.fixo;
-                self.fechar();
-                self.preta = !self.preta;
+                self.alternar_preta();
                 estava_fixo.then(|| self.resposta(agora))
             }
             _ if self.ultimos == Some(e.botoes) => None,
@@ -87,7 +163,7 @@ impl Controle {
 
     fn botoes(&mut self, b: u8, agora: Instant) -> Option<Resposta> {
         if b & p::PROXIMO_EFEITO != 0 {
-            self.efeito = (self.efeito + 1) % EFEITOS.len() as u8;
+            self.efeito = proximo_efeito(self.marcados, self.efeito);
             self.eventos.push(Evento::Ajuste);
         }
         let fraca = b & p::BATERIA_FRACA != 0;
@@ -109,13 +185,17 @@ impl Controle {
 
         let estava_fixo = self.fixo;
         if b & p::FIXAR != 0 {
-            if self.aberto && self.efeito != LASER {
+            let solto = matches!(self.efeito, LASER | RASTRO | TINTA) || self.apoio.is_some();
+            if self.aberto && !solto {
                 self.fixo = true;
             } else {
                 self.fechar();
             }
         } else if b & p::SEGURANDO != 0 {
             self.preta = false;
+            if self.apoio == Some(Apoio::Branca) {
+                self.apoio = None;
+            }
             self.fixo = false;
             self.aberto = true;
         } else {
@@ -130,12 +210,29 @@ impl Controle {
         let s = p::Saida {
             vibrar: self.vibrar,
             alarme: self.fim.is_some(),
-            efeito: self.efeito,
+            efeito: no_aparelho(self.efeito),
             fixo: self.fixo,
             minutos: self.minutos_restantes(agora),
             velocidade: self.velocidade,
         };
         p::montar_saida(s, self.mascara)
+    }
+
+    /// O efeito do ponteiro escolhido, se estiver marcado.
+    pub fn escolhido(&self) -> Option<u8> {
+        (self.marcados >> self.efeito & 1 == 1).then_some(self.efeito)
+    }
+
+    /// Tela preta. Com um efeito de tela aberto, só sai dele.
+    pub fn alternar_preta(&mut self) {
+        self.fechar();
+        self.preta = self.apoio.take().is_none() && !self.preta;
+    }
+
+    pub fn alternar_apoio(&mut self, a: Apoio) {
+        self.fechar();
+        self.preta = false;
+        self.apoio = (self.apoio != Some(a)).then_some(a);
     }
 
     fn fechar(&mut self) {

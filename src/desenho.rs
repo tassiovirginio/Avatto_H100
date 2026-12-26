@@ -1,8 +1,9 @@
-//! Desenha formas, letras e os três efeitos numa imagem na memória.
+//! Desenha formas, letras e os efeitos numa imagem na memória.
 
 use crate::config::Config;
-use crate::controle::{HOLOFOTE, LUPA};
+use crate::controle::{ANEL, CAIXA, CORTINA, DESFOQUE, FAIXA, HOLOFOTE, LUPA, TINTA};
 use crate::fonte::Fonte;
+use crate::tinta::Pedaco;
 
 /// Retângulo em pontos da imagem ou da tela, conforme o uso.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -66,7 +67,23 @@ fn misturar(p: &mut u32, cor: Cor, cobertura: f32) {
     *p = canal(24) | canal(16) | canal(8) | canal(0);
 }
 
-#[derive(Clone, Default)]
+/// Põe `fundo`, já multiplicado, por baixo do que o ponto tem.
+fn por_baixo(p: &mut u32, fundo: u32) {
+    let falta = 255 - (*p >> 24);
+    if falta == 0 || fundo == 0 {
+        return;
+    }
+    let canal = |d: u32| (((fundo >> d & 255) * falta + 127) / 255 + (*p >> d & 255)).min(255) << d;
+    *p = canal(24) | canal(16) | canal(8) | canal(0);
+}
+
+/// Distância até a borda de uma caixa de cantos redondos com centro em zero; negativa por dentro.
+fn ate_a_caixa(x: f32, y: f32, lx: f32, ly: f32, raio: f32) -> f32 {
+    let (dx, dy) = (x.abs() - lx + raio, y.abs() - ly + raio);
+    dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - raio
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Imagem {
     pub w: usize,
     pub h: usize,
@@ -96,6 +113,68 @@ impl Imagem {
             }
         }
         Imagem { w, h, pontos }
+    }
+
+    /// Encolhe para `w` por `h`; cada ponto é a média do pedaço que ele cobre.
+    pub fn reduzir(&self, w: usize, h: usize) -> Imagem {
+        let (w, h) = (w.clamp(1, self.w.max(1)), h.clamp(1, self.h.max(1)));
+        let mut pontos = Vec::with_capacity(w * h);
+        for y in 0..h {
+            let (y0, y1) = (y * self.h / h, (y + 1) * self.h / h);
+            for x in 0..w {
+                let (x0, x1) = (x * self.w / w, (x + 1) * self.w / w);
+                let mut soma = [0u32; 3];
+                for l in y0..y1 {
+                    for p in &self.pontos[l * self.w + x0..l * self.w + x1] {
+                        soma[0] += p >> 16 & 255;
+                        soma[1] += p >> 8 & 255;
+                        soma[2] += p & 255;
+                    }
+                }
+                let n = ((y1 - y0) * (x1 - x0)).max(1) as u32;
+                pontos.push(opaca((soma[0] / n) << 16 | (soma[1] / n) << 8 | (soma[2] / n)));
+            }
+        }
+        Imagem { w, h, pontos }
+    }
+
+    /// Uma cópia desfocada e um pouco mais escura. É menor que a original: quem desenha amplia.
+    pub fn desfocada(&self) -> Imagem {
+        // O desfoque acompanha a altura, para o texto de um slide ficar ilegível em qualquer tela.
+        let fator = (self.h as f32 / 270.0).round().max(1.0) as usize;
+        let mut i = self.reduzir(self.w / fator, self.h / fator);
+        for _ in 0..3 {
+            i = i.media(true).media(false);
+        }
+        for p in &mut i.pontos {
+            let canal = |d: u32| ((*p >> d & 255) * 4 / 5) << d;
+            *p = 0xFF00_0000 | canal(16) | canal(8) | canal(0);
+        }
+        i
+    }
+
+    /// Troca cada ponto pela média dos cinco em volta, deitados ou em pé.
+    fn media(&self, deitada: bool) -> Imagem {
+        const LADO: usize = 2;
+        let mut pontos = Vec::with_capacity(self.pontos.len());
+        for y in 0..self.h {
+            for x in 0..self.w {
+                let mut soma = [0u32; 3];
+                for k in 0..=2 * LADO {
+                    let (x, y) = match deitada {
+                        true => ((x + k).saturating_sub(LADO).min(self.w - 1), y),
+                        false => (x, (y + k).saturating_sub(LADO).min(self.h - 1)),
+                    };
+                    let p = self.pontos[y * self.w + x];
+                    soma[0] += p >> 16 & 255;
+                    soma[1] += p >> 8 & 255;
+                    soma[2] += p & 255;
+                }
+                let [r, g, b] = soma.map(|s| s / (2 * LADO as u32 + 1));
+                pontos.push(opaca(r << 16 | g << 8 | b));
+            }
+        }
+        Imagem { w: self.w, h: self.h, pontos }
     }
 
     /// Cor no meio de quatro pontos vizinhos.
@@ -188,8 +267,7 @@ impl<'a> Tela<'a> {
         let (lx, ly) = (r.w / 2.0 * e, r.h / 2.0 * e);
         let raio = (raio * e).min(lx).min(ly).max(0.0);
         self.varrer(ret(mx - lx - 1.0, my - ly - 1.0, 2.0 * lx + 2.0, 2.0 * ly + 2.0), |p, x, y| {
-            let (dx, dy) = ((x - mx).abs() - lx + raio, (y - my).abs() - ly + raio);
-            let d = dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - raio;
+            let d = ate_a_caixa(x - mx, y - my, lx, ly, raio);
             misturar(p, cor, (0.5 - d).clamp(0.0, 1.0));
         });
     }
@@ -200,8 +278,7 @@ impl<'a> Tela<'a> {
         let (lx, ly) = (r.w / 2.0 * e, r.h / 2.0 * e);
         let (raio, g) = ((raio * e).min(lx).min(ly), grossura * e / 2.0);
         self.varrer(ret(mx - lx - 1.0, my - ly - 1.0, 2.0 * lx + 2.0, 2.0 * ly + 2.0), |p, x, y| {
-            let (dx, dy) = ((x - mx).abs() - lx + raio, (y - my).abs() - ly + raio);
-            let d = dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - raio + g;
+            let d = ate_a_caixa(x - mx, y - my, lx, ly, raio) + g;
             misturar(p, cor, (g + 0.5 - d.abs()).clamp(0.0, 1.0));
         });
     }
@@ -216,6 +293,22 @@ impl<'a> Tela<'a> {
 
     /// Uma linha grossa de pontas redondas. Serve para os ícones.
     pub fn traco(&mut self, a: (f32, f32), b: (f32, f32), grossura: f32, cor: Cor) {
+        self.linha(a, b, grossura, |p, c| misturar(p, cor, c));
+    }
+
+    /// Um pedaço de risco. Onde dois se cruzam fica o mais forte, sem somar: um risco
+    /// transparente sai com o mesmo tom do começo ao fim.
+    pub fn risco(&mut self, r: &Pedaco) {
+        self.linha(r.a, r.b, r.grossura, |p, c| {
+            let mut novo = 0;
+            misturar(&mut novo, r.cor, c);
+            if novo >> 24 >= *p >> 24 {
+                *p = novo;
+            }
+        });
+    }
+
+    fn linha(&mut self, a: (f32, f32), b: (f32, f32), grossura: f32, f: impl Fn(&mut u32, f32)) {
         let e = self.escala;
         let (ax, ay, bx, by, g) = (a.0 * e, a.1 * e, b.0 * e, b.1 * e, grossura * e / 2.0);
         let (vx, vy) = (bx - ax, by - ay);
@@ -224,7 +317,37 @@ impl<'a> Tela<'a> {
         self.varrer(r, |p, x, y| {
             let t = (((x - ax) * vx + (y - ay) * vy) / c).clamp(0.0, 1.0);
             let d = (x - ax - t * vx).hypot(y - ay - t * vy);
-            misturar(p, cor, (g + 0.5 - d).clamp(0.0, 1.0));
+            f(p, (g + 0.5 - d).clamp(0.0, 1.0));
+        });
+    }
+
+    /// Preenche o que ainda está transparente.
+    pub fn fundo(&mut self, cor: Cor) {
+        self.varrer(self.corte, |p, _, _| por_baixo(p, cor));
+    }
+
+    /// Uma imagem do tamanho da tela, por baixo do que já existe.
+    pub fn imagem_por_baixo(&mut self, i: &Imagem) {
+        self.varrer(self.corte, |p, x, y| por_baixo(p, i.pontos[y as usize * i.w + x as usize]));
+    }
+
+    /// O fundo de quadro: branco, com uma grade leve.
+    pub fn grade(&mut self) {
+        let e = self.escala;
+        let linha = |v: f32| (v / e) as u32 % 40 == 39 && ((v - 1.0) / e) as u32 % 40 != 39;
+        self.varrer(self.corte, |p, x, y| {
+            por_baixo(p, opaca(if linha(x) || linha(y) { 0xDDE4EC } else { 0xFF_FFFF }));
+        });
+    }
+
+    /// Cobre `r` com os quadrados de `m`, que representa a tela toda. Sem imagem, fica cinza.
+    pub fn mosaico(&mut self, r: Ret, m: Option<&Imagem>) {
+        let (w, h, e) = (self.w as f32, self.h as f32, self.escala);
+        self.varrer(ret(r.x * e, r.y * e, r.w * e, r.h * e), |p, x, y| {
+            por_baixo(p, m.map_or(opaca(0x77767B), |m| {
+                let (x, y) = ((x / w * m.w as f32) as usize, (y / h * m.h as f32) as usize);
+                m.pontos[y.min(m.h - 1) * m.w + x.min(m.w - 1)]
+            }));
         });
     }
 
@@ -261,13 +384,32 @@ fn raio_do_laser(r: f32, proporcao: f32) -> f32 {
     ((8.0 + r / proporcao / 6.0) * proporcao).max(6.0)
 }
 
-/// O pedaço da tela que um efeito em (x, y) pode mudar.
-pub fn alcance(efeito: u8, x: f32, y: f32, r: f32) -> Ret {
-    let r = if efeito > LUPA { raio_do_laser(r, 1.0) } else { r } + 3.0;
-    ret(x - r, y - r, 2.0 * r, 2.0 * r)
+fn meia_caixa(r: f32) -> (f32, f32) {
+    (r * 1.6, r * 0.9)
 }
 
-/// Desenha o efeito em volta de (x, y). `foto` é o que a lupa aumenta e cobre a tela toda.
+/// O pedaço da tela que um efeito em (x, y) pode mudar.
+pub fn alcance(efeito: u8, x: f32, y: f32, r: f32) -> Ret {
+    const LONGE: f32 = 1e5; // de um lado ao outro da tela
+    let (lx, ly) = match efeito {
+        HOLOFOTE | LUPA | DESFOQUE => (r, r),
+        FAIXA => (LONGE, r * 0.6),
+        CORTINA => (LONGE, 2.0),
+        CAIXA => meia_caixa(r),
+        ANEL => (r * 1.2, r * 1.2),
+        _ => (raio_do_laser(r, 1.0), raio_do_laser(r, 1.0)),
+    };
+    ret(x - lx - 3.0, y - ly - 3.0, 2.0 * lx + 6.0, 2.0 * ly + 6.0)
+}
+
+/// A onda que sai do anel. `k` vai de 0 a 1.
+pub fn onda(t: &mut Tela, cor: u32, (x, y): (f32, f32), r: f32, k: f32) {
+    let r = r * (0.5 + 0.7 * k);
+    t.borda(ret(x - r, y - r, 2.0 * r, 2.0 * r), r, 6.0 * (1.0 - k) + 1.0, com_alfa(cor, 0.9 * (1.0 - k)));
+}
+
+/// Desenha o efeito em volta de (x, y). `foto` cobre a tela toda: é o que a lupa
+/// aumenta ou, já desfocada, o que o holofote com desfoque mostra em volta.
 /// `proporcao` encolhe os detalhes na prévia.
 #[allow(clippy::too_many_arguments)]
 pub fn efeito(t: &mut Tela, c: &Config, qual: u8, centro: Option<(f32, f32)>, r: f32, foto: Option<&Imagem>, proporcao: f32) {
@@ -275,8 +417,13 @@ pub fn efeito(t: &mut Tela, c: &Config, qual: u8, centro: Option<(f32, f32)>, r:
     let toda = t.corte;
     let escuro = com_alfa(0, c.escuridao as f32 / 100.0);
     let Some((x, y)) = centro else {
-        if qual == HOLOFOTE {
-            t.varrer(toda, |p, _, _| misturar(p, escuro, 1.0));
+        match (qual, foto) {
+            (DESFOQUE, Some(f)) => {
+                let (fx, fy) = (f.w as f32 / t.w as f32, f.h as f32 / t.h as f32);
+                t.varrer(toda, |p, x, y| misturar(p, f.em(x * fx, y * fy), 1.0));
+            }
+            (HOLOFOTE | CAIXA | FAIXA | DESFOQUE, _) => t.varrer(toda, |p, _, _| misturar(p, escuro, 1.0)),
+            _ => {}
         }
         return;
     };
@@ -285,6 +432,50 @@ pub fn efeito(t: &mut Tela, c: &Config, qual: u8, centro: Option<(f32, f32)>, r:
         HOLOFOTE => t.varrer(toda, |p, px, py| {
             misturar(p, escuro, ((px - x).hypot(py - y) - re + 0.5).clamp(0.0, 1.0));
         }),
+        FAIXA => t.varrer(toda, |p, _, py| {
+            misturar(p, escuro, ((py - y).abs() - re * 0.6 + 0.5).clamp(0.0, 1.0));
+        }),
+        // O que está abaixo só aparece quando o ponteiro desce, então nada pode vazar.
+        CORTINA => t.varrer(toda, |p, _, py| {
+            let perto = ((py - y) / (2.0 * e)).clamp(0.0, 1.0);
+            misturar(p, opaca(if perto < 1.0 { 0x5A5A66 } else { 0x15151A }), (py - y + 0.5).clamp(0.0, 1.0));
+        }),
+        CAIXA => {
+            let (lx, ly) = meia_caixa(re);
+            let canto = 18.0 * proporcao * e;
+            t.varrer(toda, |p, px, py| {
+                misturar(p, escuro, (ate_a_caixa(px - x, py - y, lx, ly, canto) + 0.5).clamp(0.0, 1.0));
+            });
+            if c.contorno {
+                let (x, y, lx, ly) = (x / e, y / e, lx / e, ly / e);
+                t.borda(ret(x - lx, y - ly, 2.0 * lx, 2.0 * ly), 18.0 * proporcao, 2.0, 0xB0FF_FFFF);
+            }
+        }
+        DESFOQUE => {
+            // Sem a foto, fica como o holofote comum.
+            let Some(f) = foto.filter(|f| f.w > 0) else {
+                return efeito(t, c, HOLOFOTE, centro, r, None, proporcao);
+            };
+            let (fx, fy) = (f.w as f32 / t.w as f32, f.h as f32 / t.h as f32);
+            let macio = 12.0 * proporcao * e;
+            t.varrer(toda, |p, px, py| {
+                let fora = (((px - x).hypot(py - y) - re) / macio + 1.0).clamp(0.0, 1.0);
+                if fora > 0.0 {
+                    misturar(p, f.em(px * fx, py * fy), fora);
+                }
+            });
+        }
+        ANEL => {
+            let (x, y, r) = (x / e, y / e, r * 0.5);
+            let lado = ret(x - r, y - r, 2.0 * r, 2.0 * r);
+            t.borda(lado.menor(-1.0), r, (8.0 * proporcao).max(2.0), com_alfa(0, 0.25));
+            t.borda(lado, r, (6.0 * proporcao).max(1.5), opaca(c.cor));
+        }
+        TINTA => {
+            let g = crate::tinta::grossura(TINTA, c.tamanho) * proporcao.max(0.6) / 2.0 + 1.0;
+            let (x, y) = (x / e, y / e);
+            t.caixa(ret(x - g, y - g, 2.0 * g, 2.0 * g), g, opaca(c.cor));
+        }
         LUPA => {
             let Some(foto) = foto.filter(|f| f.w > 0) else { return };
             let (fx, fy) = (foto.w as f32 / t.w as f32, foto.h as f32 / t.h as f32);

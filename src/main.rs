@@ -9,7 +9,8 @@ Apresentador H100
   --fundo             abre em segundo plano, sem janela
   --simular           usa um H100 simulado
   --fazer FUNÇÃO      aciona uma função, para usar em atalhos:
-                      proximo, anterior, iniciar, sair, preta, tempo, testar, encerrar
+                      proximo, anterior, iniciar, sair, preta, tempo, testar, encerrar,
+                      marcar, quadro, branca, contagem, borrao, limpar
   --instalar          instala na sua pasta pessoal e libera o receptor USB (pede senha)
   --remover           desfaz a instalação
   --sem-senha         com as duas opções acima: não mexe na permissão do receptor

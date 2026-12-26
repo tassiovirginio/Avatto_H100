@@ -2,11 +2,13 @@
 
 use crate::bandeja::{Bandeja, Estado, Pedido as DaBandeja};
 use crate::config::Config;
-use crate::controle::{Controle, Evento as Aviso, Resposta, EFEITOS, LUPA};
-use crate::desenho::{alcance, efeito, opaca, raio, ret, Fontes, Imagem, Lado, Ret, Tela};
+use crate::controle::{Apoio, Controle, Evento as Aviso, Resposta, ANEL, APOIOS, EFEITOS, RASTRO, TINTA};
+use crate::desenho::{opaca, ret, Fontes, Imagem, Lado, Ret, Tela};
 use crate::janela::{Acao, Janela, Tecla, Visao};
+use crate::palco::{self, Cena, Desenhado};
 use crate::simulador::Simulador;
 use crate::sistema::{self, Memoria};
+use crate::tinta::{ponta, Pedaco, Ponto, Riscos, Viva};
 use crate::usb::{self, Porta};
 use crate::wayland::{Arg, Conexao, Evento, Id, Tipo, DISPLAY};
 use crate::{instalar, APP_ID};
@@ -20,11 +22,17 @@ use std::{env, fs};
 
 use Arg::{F, I, S, U};
 
-pub const FUNCOES: [&str; 8] =
-    ["proximo", "anterior", "iniciar", "sair", "preta", "tempo", "testar", "encerrar"];
+pub const FUNCOES: [&str; 14] = [
+    "proximo", "anterior", "iniciar", "sair", "preta", "tempo", "testar", "encerrar",
+    "marcar", "quadro", "branca", "contagem", "borrao", "limpar",
+];
 /// Movimentos do ponteiro que soltam um efeito fixo.
 const MOVEU: u32 = 10;
 const BOTAO_ESQUERDO: u32 = 272;
+const BOTAO_DIREITO: u32 = 273;
+const BOTAO_DO_MEIO: u32 = 274;
+/// Um borrão menor que isto foi um clique sem querer.
+const MENOR_BORRAO: f32 = 8.0;
 
 fn ms(n: u64) -> Duration {
     Duration::from_millis(n)
@@ -119,40 +127,15 @@ struct Quadro {
     tem: Option<Desenhado>,
 }
 
-#[derive(Clone, PartialEq)]
-struct Cena {
-    efeito: Option<u8>,
-    preta: bool,
-    fixo: bool,
-    config: Config,
-}
-
-#[derive(Clone, PartialEq)]
-struct Desenhado {
-    cena: Cena,
-    ponto: Option<(f32, f32)>,
-}
-
-impl Desenhado {
-    /// O pedaço que o efeito ocupa em volta do ponteiro.
-    fn lugar(&self) -> Option<Ret> {
-        let (x, y) = self.ponto?;
-        Some(alcance(self.cena.efeito?, x, y, raio(self.cena.config.tamanho)))
-    }
-
-    /// O que muda na tela ao passar de `antes` para este. None: tudo.
-    fn diferenca(&self, antes: &Option<Desenhado>) -> Option<Ret> {
-        let antes = antes.as_ref().filter(|a| a.cena == self.cena)?;
-        Some(match (antes.lugar(), self.lugar()) {
-            (Some(a), Some(b)) => a.uniao(&b),
-            (a, b) => a.or(b).unwrap_or(ret(0.0, 0.0, 0.0, 0.0)),
-        })
-    }
-}
-
 enum Papel {
     Janela,
-    Efeito { foto: Option<Imagem>, ponto: Option<(f32, f32)> },
+    Efeito {
+        monitor: Id,
+        foto: Option<Imagem>,
+        ponto: Option<Ponto>,
+        /// Os cliques passam para o que está embaixo.
+        passa: bool,
+    },
     Aviso { titulo: String, texto: String, fim: Instant },
 }
 
@@ -194,6 +177,26 @@ struct Monitor {
     escala: i32,
     /// Giro da tela, de 0 a 7, como no Wayland.
     giro: u32,
+    riscos: Riscos,
+}
+
+/// O que o ponteiro está riscando.
+#[derive(Clone, Copy, PartialEq)]
+enum Risco {
+    /// Some sozinho; o número é o do efeito.
+    Vivo(u8),
+    Marca,
+    Quadro,
+    Borrao,
+}
+
+/// Um risco pela metade.
+#[derive(Clone, Copy)]
+struct Caneta {
+    risco: Risco,
+    monitor: Id,
+    inicio: Ponto,
+    ultimo: Ponto,
 }
 
 /// Uma foto da tela a caminho.
@@ -238,6 +241,15 @@ pub struct App {
     bandeja: Option<Bandeja>,
 
     cena: Option<Cena>,
+    caneta: Option<Caneta>,
+    /// O botão esquerdo está apertado sobre um efeito.
+    apertado: bool,
+    /// Quando saiu a última onda do anel.
+    onda_em: Option<Instant>,
+    /// Ajuda no pé da tela, por alguns segundos.
+    dica: Option<(String, Instant)>,
+    fim_da_pausa: Option<Instant>,
+    pausa_tocou: bool,
     passos: u32,
     copias: Vec<Copia>,
     /// Teclados virtuais à espera de o compositor ler a tecla.
@@ -265,7 +277,8 @@ impl App {
             fontes: Fontes::novas(), ponteiro: 0, cursor: 0, teclado: 0, mouse_em: 0, entrada: 0,
             janela_com_foco: false, shift: false, janela: Janela::default(),
             visao: Visao::default(), config, controle: Controle::default(), simulador: None,
-            porta: None, erro_usb: false, ouvido, bandeja: Bandeja::abrir().ok(), cena: None, passos: 0, copias: vec![],
+            porta: None, erro_usb: false, ouvido, bandeja: Bandeja::abrir().ok(), cena: None,
+            caneta: None, apertado: false, onda_em: None, dica: None, fim_da_pausa: None, pausa_tocou: false, passos: 0, copias: vec![],
             teclas_indo: vec![], recado: None, foto_em: None, teste_ate: None, tecla_em: None,
             salvar_em: None, passo_em: agora, procurar_em: agora, inicio: agora, sair: false,
         };
@@ -302,7 +315,9 @@ impl App {
             let agora = Instant::now();
             self.horarios(agora)?;
             self.avisos(agora)?;
-            self.aplicar()?;
+            self.riscar(agora);
+            self.animar(agora);
+            self.aplicar(agora)?;
             self.atualizar_visao(agora);
             self.pintar()?;
             self.wl.enviar()?;
@@ -310,6 +325,7 @@ impl App {
             let proximo = [
                 Some(self.passo_em), Some(self.procurar_em), self.foto_em, self.teste_ate,
                 self.salvar_em, self.tecla_em.map(|t| t.1), self.recado.as_ref().map(|r| r.1),
+                self.dica.as_ref().map(|d| d.1), self.proximo_segundo(agora),
             ];
             let fim_do_aviso = self.superficies.iter().filter_map(|s| match s.papel {
                 Papel::Aviso { fim, .. } => Some(fim),
@@ -371,6 +387,8 @@ impl App {
             let fazer = match p {
                 DaBandeja::Abrir => None,
                 DaBandeja::Preta => Some("preta"),
+                DaBandeja::Apoio(a) => Some(a.funcao()),
+                DaBandeja::Limpar => Some("limpar"),
                 DaBandeja::Tempo => Some("tempo"),
                 DaBandeja::Encerrar => Some("encerrar"),
             };
@@ -387,10 +405,14 @@ impl App {
             Some("anterior") => self.tecla(Tecla::Anterior),
             Some("iniciar") => self.tecla(Tecla::Iniciar),
             Some("sair") => self.tecla(Tecla::Sair),
-            Some("preta") => self.controle.preta = !self.controle.preta,
+            Some("preta") => self.controle.alternar_preta(),
             Some("tempo") => self.alternar_tempo(),
-            Some("testar") => self.teste_ate = Some(Instant::now() + ms(5000)),
-            Some(_) => self.sair = true,
+            Some("testar") => self.testar(),
+            Some("limpar") => self.limpar(),
+            Some(f) => match APOIOS.into_iter().find(|a| a.funcao() == f) {
+                Some(a) => self.alternar_apoio(a),
+                None => self.sair = true, // encerrar
+            },
             None if !p.fundo => {
                 // Uma janela nova recebe o foco; uma já aberta poderia ficar escondida.
                 if !self.janela_com_foco {
@@ -421,6 +443,10 @@ impl App {
         if venceu(self.teste_ate) {
             self.teste_ate = None;
         }
+        if venceu(self.dica.as_ref().map(|d| d.1)) {
+            self.dica = None;
+            self.sujar_efeitos();
+        }
         if venceu(self.recado.as_ref().map(|r| r.1)) {
             self.recado = None;
         }
@@ -435,8 +461,15 @@ impl App {
             self.enviar_tecla(t)?;
         }
         if venceu(self.foto_em) {
-            self.foto_em = None;
-            self.fotografar()?;
+            // Antes da foto, a tela precisa ter saído com o que está no palco agora.
+            let falta = |s: &Superficie| matches!(s.papel, Papel::Efeito { .. })
+                && (!s.pronta || s.suja || s.espera.is_some());
+            if self.superficies.iter().any(falta) {
+                self.foto_em = Some(agora + ms(15));
+            } else {
+                self.foto_em = None;
+                self.fotografar()?;
+            }
         }
         let vencidos: Vec<_> = self.superficies.iter()
             .filter(|s| matches!(s.papel, Papel::Aviso { fim, .. } if agora >= fim))
@@ -509,7 +542,8 @@ impl App {
 
     fn ajustar_controle(&mut self) {
         let (c, p) = (&mut self.controle, &self.config);
-        (c.efeito, c.tamanho) = (p.efeito, p.tamanho);
+        (c.efeito, c.marcados, c.tamanho) = (p.efeito, p.efeitos, p.tamanho);
+        c.apoio = c.apoio.filter(|a| p.apoios & a.bit() != 0);
         (c.velocidade, c.antiperda) = (p.velocidade, p.antiperda);
     }
 
@@ -553,6 +587,51 @@ impl App {
         }
     }
 
+    fn testar(&mut self) {
+        if self.config.escolhido().is_none() {
+            return self.recado("Marque ao menos um efeito do ponteiro na aba Efeitos");
+        }
+        self.teste_ate = Some(Instant::now() + ms(5000));
+        self.onda_em = Some(Instant::now());
+    }
+
+    fn alternar_apoio(&mut self, a: Apoio) {
+        if self.config.apoios & a.bit() == 0 {
+            let texto = "Marque na aba Efeitos para usar.";
+            if let Err(e) = self.avisar(&format!("{}: desativado", a.nome()), texto, Instant::now()) {
+                eprintln!("h100: {e}");
+            }
+            return;
+        }
+        if self.g.camadas == 0 {
+            return self.recado("Este ambiente gráfico não permite mostrar os efeitos");
+        }
+        self.controle.alternar_apoio(a);
+        self.dica = None;
+        if self.controle.apoio == Some(a) {
+            let dica = match a {
+                Apoio::Marcar | Apoio::Quadro => "Segure e risque  ·  botão do meio limpa  ·  botão direito sai",
+                Apoio::Borrao => "Arraste sobre o que quer esconder  ·  botão direito sai",
+                Apoio::Contagem => "Clique para sair",
+                Apoio::Branca => return,
+            };
+            self.dica = Some((dica.into(), Instant::now() + ms(5000)));
+        }
+    }
+
+    fn limpar(&mut self) {
+        let quadro = self.controle.apoio == Some(Apoio::Quadro);
+        for m in &mut self.monitores {
+            m.riscos.limpar(quadro);
+        }
+        self.caneta = None;
+        // Uma foto já tirada ainda mostraria os riscos.
+        if self.cena.as_ref().is_some_and(|c| c.foto().is_some()) {
+            self.cena = None;
+        }
+        self.sujar_efeitos();
+    }
+
     fn recado(&mut self, texto: &str) {
         eprintln!("h100: {texto}");
         self.recado = Some((texto.into(), Instant::now() + ms(4000)));
@@ -568,7 +647,10 @@ impl App {
             let visor = if m > 0 { m.to_string() } else { "nada".into() };
             ("Simulando um H100", format!("No visor: {visor}"))
         } else if c.online {
-            ("Passador conectado", format!("Efeito atual: {}", EFEITOS[c.efeito as usize].to_lowercase()))
+            ("Passador conectado", match c.escolhido() {
+                Some(e) => format!("Efeito atual: {}", EFEITOS[e as usize].to_lowercase()),
+                None => "Nenhum efeito do ponteiro marcado".into(),
+            })
         } else if self.erro_usb {
             ("Sem permissão para usar o receptor", "Rode h100-apresentador --instalar e reconecte o receptor".into())
         } else if c.receptor {
@@ -584,13 +666,17 @@ impl App {
             faltas.push("enviar teclas");
         }
         if self.g.camadas != 0 && self.g.copiador == 0 {
-            faltas.push("usar a lupa");
+            faltas.push("usar a lupa e o desfoque");
         }
+        let marcados = APOIOS.into_iter().filter(|a| self.config.apoios & a.bit() != 0);
+        let riscado = self.monitores.iter().any(|m| m.riscos.ficam() || !m.riscos.quadro.vazia());
         let estado = Estado {
             situacao: situacao.into(),
             ligado: c.online,
             bateria_fraca: c.bateria_fraca,
             preta: c.preta,
+            apoios: marcados.map(|a| (a, c.apoio == Some(a))).collect(),
+            riscado,
             faltam: c.alarme_ligado().then(|| c.minutos_restantes(agora)),
             minutos: self.config.minutos,
         };
@@ -610,6 +696,8 @@ impl App {
             simulando,
             pode_simular: simulando || !c.receptor,
             preta: c.preta,
+            apoio: c.apoio,
+            riscado,
             testando: self.teste_ate.is_some(),
             alarme: c.alarme_ligado(),
             segundos: c.segundos_restantes(agora),
@@ -661,8 +749,13 @@ impl App {
             Acao::Aba(i) => self.janela.trocar_aba(i),
             Acao::Fechar => self.fechar_janela(),
             Acao::Tecla(t) => self.tecla(t),
-            Acao::Preta => self.controle.preta = !self.controle.preta,
-            Acao::Testar => self.teste_ate = Some(Instant::now() + ms(5000)),
+            Acao::Preta => self.controle.alternar_preta(),
+            Acao::Testar => self.testar(),
+            Acao::Apoio(a) => self.alternar_apoio(a),
+            Acao::Limpar => self.limpar(),
+            Acao::Marcar(e) => self.mudar(|c| c.marcar(e)),
+            Acao::MarcarApoio(a) => self.mudar(|c| c.apoios ^= a.bit()),
+            Acao::Contorno => self.mudar(|c| c.contorno = !c.contorno),
             Acao::Tempo => self.alternar_tempo(),
             Acao::Somar(m, n) => self.mudar(|c| m.mudar(c, m.ler(c) + n)),
             Acao::Barra(m) => self.mudar(|c| m.mudar(c, valor)),
@@ -688,57 +781,196 @@ impl App {
 
     // Efeitos na tela
 
-    fn aplicar(&mut self) -> io::Result<()> {
+    /// O efeito do ponteiro que deve aparecer agora.
+    fn efeito_aberto(&self) -> Option<u8> {
         let c = &self.controle;
-        let nova = Cena {
-            efeito: (c.aberto || self.teste_ate.is_some()).then_some(c.efeito),
+        let aberto = (c.aberto || self.teste_ate.is_some()) && !c.preta && c.apoio.is_none();
+        c.escolhido().filter(|_| aberto)
+    }
+
+    fn aplicar(&mut self, agora: Instant) -> io::Result<()> {
+        let c = &self.controle;
+        let mut nova = Cena {
+            efeito: self.efeito_aberto(),
+            apoio: c.apoio,
             preta: c.preta,
             fixo: c.fixo,
+            fica: self.monitores.iter().any(|m| m.riscos.ficam() || !m.riscos.vivas.is_empty()),
+            na_foto: self.foto_em.is_some() || !self.copias.is_empty(),
             config: self.config.clone(),
         };
         if self.cena.as_ref() == Some(&nova) {
             return Ok(());
         }
-        let e_lupa = |c: &Cena| c.efeito == Some(LUPA) && !c.preta;
-        let (lupa, visivel) = (e_lupa(&nova), nova.preta || nova.efeito.is_some());
-        let antes = self.cena.replace(nova);
-        if !visivel || self.g.camadas == 0 {
+        let antes = self.cena.take();
+        if nova.efeito == Some(ANEL) && antes.as_ref().is_none_or(|a| a.efeito != Some(ANEL)) {
+            self.onda_em = Some(agora);
+        }
+        let contando = |c: &Cena| c.apoio == Some(Apoio::Contagem);
+        if !contando(&nova) {
+            self.fim_da_pausa = None;
+        } else if self.fim_da_pausa.is_none() {
+            self.pausa_tocou = false;
+            self.fim_da_pausa = Some(agora + Duration::from_secs(self.config.pausa as u64 * 60));
+        }
+        if self.g.camadas == 0 || !(nova.fica || nova.segura_o_mouse()) {
+            nova.na_foto = false;
+            self.cena = Some(nova);
             self.largar_fotos()?;
             return self.fechar_efeitos();
         }
-        if lupa && !antes.as_ref().is_some_and(e_lupa) {
-            // A foto não pode incluir o efeito anterior: tira tudo e espera um instante.
-            self.fechar_efeitos()?;
+        let foto = nova.foto();
+        if foto.is_none() {
             self.largar_fotos()?;
-            self.foto_em = Some(Instant::now() + ms(60));
-            return Ok(());
+            nova.na_foto = false;
+            for s in &mut self.superficies {
+                if let Papel::Efeito { foto, .. } = &mut s.papel {
+                    *foto = None;
+                }
+            }
+        } else if foto != antes.as_ref().and_then(Cena::foto) {
+            // A foto não pode incluir o efeito anterior: tira tudo e espera um instante. O que
+            // fica na tela continua, senão a foto mostraria o que um borrão esconde.
+            self.largar_fotos()?;
+            self.foto_em = Some(agora + ms(if nova.fica { 30 } else { 60 }));
+            nova.na_foto = true;
+            if !nova.fica {
+                self.fechar_efeitos()?;
+            }
         }
-        if lupa && (self.foto_em.is_some() || !self.copias.is_empty()) {
-            return Ok(());
-        }
-        self.largar_fotos()?;
-        if !antes.as_ref().is_some_and(|a| a.fixo) {
+        let espera_vazia = nova.na_foto && !nova.fica;
+        self.cena = Some(nova);
+        if !antes.is_some_and(|a| a.fixo) {
             self.passos = 0;
         }
-        if !self.superficies.iter().any(|s| matches!(s.papel, Papel::Efeito { .. })) {
-            self.abrir_efeitos(vec![])?;
+        if espera_vazia {
+            return self.fechar_efeitos();
         }
-        for s in &mut self.superficies {
-            s.suja |= matches!(s.papel, Papel::Efeito { .. });
-        }
+        self.abrir_efeitos()?;
+        self.sujar_efeitos();
         self.mudar_cursor()
     }
 
-    fn abrir_efeitos(&mut self, mut fotos: Vec<(Id, Option<Imagem>)>) -> io::Result<()> {
+    fn sujar_efeitos(&mut self) {
+        for s in &mut self.superficies {
+            s.suja |= matches!(s.papel, Papel::Efeito { .. });
+        }
+    }
+
+    /// Abre os que faltam, um em cada monitor.
+    fn abrir_efeitos(&mut self) -> io::Result<()> {
         let telas: Vec<_> = self.monitores.iter().map(|m| (m.id, m.escala)).collect();
         for (monitor, escala) in telas {
-            let foto = fotos.iter_mut().find(|f| f.0 == monitor).and_then(|f| f.1.take());
-            let papel = Papel::Efeito { foto, ponto: None };
+            if self.superficies.iter().any(|s| matches!(s.papel, Papel::Efeito { monitor: m, .. } if m == monitor)) {
+                continue;
+            }
+            let papel = Papel::Efeito { monitor, foto: None, ponto: None, passa: false };
             let s = self.superficie(papel, escala as u32 * 120)?;
             // Ancorada nos quatro lados, por cima de tudo.
             self.camada(s, monitor, "h100-efeitos", 15, (0, 0))?;
         }
         Ok(())
+    }
+
+    /// Onde está o ponteiro, se estiver sobre um efeito.
+    fn sobre_efeito(&self) -> Option<(Id, Ponto)> {
+        self.superficies.iter().find(|s| s.id == self.mouse_em).and_then(|s| match s.papel {
+            Papel::Efeito { monitor, ponto, .. } => ponto.map(|p| (monitor, p)),
+            _ => None,
+        })
+    }
+
+    /// Continua, começa ou termina o risco do ponteiro.
+    fn riscar(&mut self, agora: Instant) {
+        if self.foto_em.is_some() || !self.copias.is_empty() {
+            return;
+        }
+        let segurando = self.controle.aberto || self.apertado;
+        let risco = match (self.controle.apoio, self.efeito_aberto()) {
+            (Some(Apoio::Marcar), _) if segurando => Some(Risco::Marca),
+            (Some(Apoio::Quadro), _) if segurando => Some(Risco::Quadro),
+            (Some(Apoio::Borrao), _) if segurando => Some(Risco::Borrao),
+            (_, Some(e @ (RASTRO | TINTA))) => Some(Risco::Vivo(e)),
+            _ => None,
+        };
+        let Some(risco) = risco else {
+            if let Some(c) = self.caneta.take().filter(|c| c.risco == Risco::Borrao) {
+                self.esconder(c);
+            }
+            return;
+        };
+        let Some((monitor, p)) = self.sobre_efeito() else { return };
+        let antes = self.caneta.filter(|c| c.risco == risco && c.monitor == monitor);
+        if antes.is_some_and(|c| c.ultimo == p) {
+            return;
+        }
+        let (a, inicio) = antes.map_or((p, p), |c| (c.ultimo, c.inicio));
+        self.caneta = Some(Caneta { risco, monitor, inicio, ultimo: p });
+        let (tamanho, cor) = (self.config.tamanho, self.config.cor);
+        if let Some(m) = self.monitores.iter_mut().find(|m| m.id == monitor) {
+            let pedaco = |quadro| {
+                let (grossura, cor) = ponta(quadro, tamanho, cor);
+                Pedaco { a, b: p, grossura, cor }
+            };
+            match risco {
+                Risco::Vivo(efeito) => m.riscos.vivas.push(Viva { a, b: p, em: agora, efeito }),
+                Risco::Marca => m.riscos.marca.riscar(pedaco(false)),
+                Risco::Quadro => m.riscos.quadro.riscar(pedaco(true)),
+                Risco::Borrao => {}
+            }
+        }
+        self.sujar_efeitos();
+    }
+
+    /// Guarda o trecho escolhido para o borrão e sai do modo de escolher.
+    fn esconder(&mut self, c: Caneta) {
+        let r = trecho(&c);
+        self.sujar_efeitos();
+        if self.controle.apoio != Some(Apoio::Borrao) || r.w < MENOR_BORRAO || r.h < MENOR_BORRAO {
+            return;
+        }
+        let foto = self.superficies.iter().find_map(|s| match &s.papel {
+            Papel::Efeito { monitor, foto, .. } if *monitor == c.monitor => foto.clone(),
+            _ => None,
+        });
+        if let Some(m) = self.monitores.iter_mut().find(|m| m.id == c.monitor) {
+            m.riscos.borroes.push((r, foto));
+        }
+        self.controle.apoio = None;
+        self.dica = None;
+    }
+
+    /// O que muda sozinho com o tempo. O compositor chama de volta a cada quadro mostrado.
+    fn animar(&mut self, agora: Instant) {
+        let mut mudou = false;
+        for m in &mut self.monitores {
+            mudou |= m.riscos.envelhecer(agora);
+        }
+        if let Some(o) = self.onda_em {
+            mudou = true;
+            if agora.saturating_duration_since(o) >= palco::ONDA {
+                self.onda_em = None;
+            }
+        }
+        if let Some(fim) = self.fim_da_pausa {
+            let falta = segundos_ate(fim, agora);
+            let mostrado = self.superficies.iter().find_map(|s| s.mostrado.as_ref()).map(|d| d.falta);
+            mudou |= mostrado.is_some_and(|m| m != falta);
+            if falta == 0 && !self.pausa_tocou {
+                self.pausa_tocou = true;
+                bipar();
+            }
+        }
+        if mudou {
+            self.sujar_efeitos();
+        }
+    }
+
+    /// Quando o relógio da pausa muda.
+    fn proximo_segundo(&self, agora: Instant) -> Option<Instant> {
+        let fim = self.fim_da_pausa?;
+        let falta = segundos_ate(fim, agora);
+        (falta > 0).then(|| fim - Duration::from_secs(falta - 1))
     }
 
     fn camada(&mut self, s: Id, monitor: Id, nome: &str, ancora: u32, (w, h): (u32, u32)) -> io::Result<()> {
@@ -775,19 +1007,26 @@ impl App {
         let papel = Papel::Aviso { titulo: titulo.into(), texto: texto.into(), fim: agora + ms(7000) };
         let escala = self.monitores.first().map_or(1, |m| m.escala) as u32 * 120;
         let s = self.superficie(papel, escala)?;
-        // Uma região vazia deixa os cliques passarem.
-        let r = self.wl.novo(Tipo::Regiao);
-        self.wl.pedir(self.g.compositor, 1, &[U(r)])?;
-        self.wl.pedir(s, 5, &[U(r)])?;
-        self.wl.pedir(r, 0, &[])?;
+        self.deixar_passar(s, true)?;
         self.camada(s, 0, "h100-aviso", 1 | 8, (360, 76))
     }
 
-    // Foto da tela, para a lupa
+    /// Uma região vazia deixa os cliques passarem; sem região, a superfície toda os recebe.
+    fn deixar_passar(&mut self, s: Id, passa: bool) -> io::Result<()> {
+        if !passa {
+            return self.wl.pedir(s, 5, &[U(0)]);
+        }
+        let r = self.wl.novo(Tipo::Regiao);
+        self.wl.pedir(self.g.compositor, 1, &[U(r)])?;
+        self.wl.pedir(s, 5, &[U(r)])?;
+        self.wl.pedir(r, 0, &[])
+    }
+
+    // Foto da tela, para a lupa, o desfoque e o borrão
 
     fn fotografar(&mut self) -> io::Result<()> {
         if self.g.copiador == 0 || self.monitores.is_empty() {
-            return self.abrir_efeitos(vec![]);
+            return self.mostrar_com(vec![]);
         }
         for m in &self.monitores {
             let id = self.wl.novo(Tipo::Copia);
@@ -857,7 +1096,25 @@ impl App {
         }
         let fotos = self.copias.iter_mut().map(|c| (c.monitor, c.pronta.take().flatten())).collect();
         self.largar_fotos()?;
-        self.abrir_efeitos(fotos)
+        self.mostrar_com(fotos)
+    }
+
+    /// Abre os efeitos com as fotos que chegaram.
+    fn mostrar_com(&mut self, mut fotos: Vec<(Id, Option<Imagem>)>) -> io::Result<()> {
+        let Some(cena) = &mut self.cena else { return Ok(()) };
+        cena.na_foto = false;
+        let Some(tipo) = cena.foto() else { return Ok(()) };
+        self.abrir_efeitos()?;
+        for s in &mut self.superficies {
+            if let Papel::Efeito { monitor, foto, .. } = &mut s.papel {
+                let nova = fotos.iter_mut().find(|f| f.0 == *monitor).and_then(|f| f.1.take());
+                *foto = nova.map(|i| tipo.preparar(i));
+                // A imagem depende da foto, que não entra na comparação do que mudou.
+                (s.suja, s.mostrado) = (true, None);
+                s.quadros.iter_mut().for_each(|q| q.tem = None);
+            }
+        }
+        self.mudar_cursor()
     }
 
     // Teclas
@@ -997,6 +1254,8 @@ impl App {
         let q = &mut s.quadros[k];
         let mut t = Tela::nova(q.memoria.pontos(), w, h, escala);
         let mut dano = None;
+        // Mudou quem recebe os cliques: verdadeiro se eles passam.
+        let mut regiao = None;
         match &s.papel {
             Papel::Janela => self.janela.desenhar(&mut t, &mut self.fontes, &self.visao),
             Papel::Aviso { titulo, texto, .. } => {
@@ -1006,31 +1265,46 @@ impl App {
                 t.texto(&mut self.fontes.forte, titulo, 18.0, 32.0, 16.0, opaca(0xFFFFFF), Lado::Esquerda);
                 t.texto(&mut self.fontes.normal, texto, 18.0, 55.0, 14.0, opaca(0xD8D8DE), Lado::Esquerda);
             }
-            Papel::Efeito { foto, ponto } => {
+            Papel::Efeito { monitor, foto, ponto, passa } => {
                 let Some(cena) = &self.cena else { return Ok(()) };
-                let d = Desenhado { cena: cena.clone(), ponto: *ponto };
-                if let Some(r) = d.diferenca(&q.tem) {
+                let Some(m) = self.monitores.iter_mut().find(|m| m.id == *monitor) else { return Ok(()) };
+                let agora = Instant::now();
+                let escolhendo = self.caneta.filter(|c| c.risco == Risco::Borrao && c.monitor == *monitor);
+                let falta = self.fim_da_pausa.map_or(0, |f| segundos_ate(f, agora));
+                let dica = self.dica.as_ref().map(|d| d.0.clone()).filter(|_| cena.apoio.is_some());
+                let d = Desenhado::novo(cena.clone(), *ponto, escolhendo.as_ref().map(trecho), falta, dica, &m.riscos);
+                dano = d.diferenca(&s.mostrado, &m.riscos);
+                // Mandar de novo uma imagem igual faria a foto esperar à toa até um segundo.
+                let igual = dano.is_some_and(|r| r.w <= 0.0 || r.h <= 0.0);
+                if igual && *passa != cena.segura_o_mouse() {
+                    s.suja = false;
+                    return Ok(());
+                }
+                if let Some(r) = d.diferenca(&q.tem, &m.riscos) {
                     t.cortar(r);
                 }
-                if cena.preta {
-                    t.limpar(opaca(0));
-                } else {
-                    t.limpar(0);
-                    let c = &cena.config;
-                    efeito(&mut t, c, c.efeito, *ponto, raio(c.tamanho), foto.as_ref(), 1.0);
+                palco::pintar(&mut t, &mut self.fontes, &d, &mut m.riscos, foto.as_ref(), self.onda_em, agora);
+                if *passa == cena.segura_o_mouse() {
+                    regiao = Some(!*passa);
                 }
-                dano = d.diferenca(&s.mostrado);
                 q.tem = Some(d.clone());
                 s.mostrado = Some(d);
             }
+        }
+        if let (Some(nova), Papel::Efeito { passa, .. }) = (regiao, &mut s.papel) {
+            *passa = nova;
         }
         q.livre = false;
         s.suja = false;
         let (id, quadro, janelinha, lw, lh) = (s.id, q.id, s.janelinha, s.w, s.h);
         // Uma folga em volta cobre os arredondamentos.
-        let d = dano.map_or(ret(0.0, 0.0, w as f32, h as f32), |r| {
-            ret(r.x * escala - 2.0, r.y * escala - 2.0, r.w * escala + 4.0, r.h * escala + 4.0)
+        let toda = ret(0.0, 0.0, w as f32, h as f32);
+        let d = dano.map_or(toda, |r| {
+            ret(r.x * escala, r.y * escala, r.w * escala, r.h * escala).menor(-2.0).corte(&toda)
         });
+        if let Some(passa) = regiao {
+            self.deixar_passar(id, passa)?;
+        }
         self.wl.pedir(id, 1, &[U(quadro), I(0), I(0)])?;
         self.wl.pedir(id, 9, &[I(d.x as i32), I(d.y as i32), I(d.w.ceil() as i32 + 1), I(d.h.ceil() as i32 + 1)])?;
         if let Some(j) = janelinha {
@@ -1089,6 +1363,8 @@ impl App {
                     m.escala = escala.max(1);
                 }
             }
+            // Chegou depois de a superfície fechar: responder derrubaria a conexão.
+            (Tipo::XdgSuperficie | Tipo::Camada, 0) if self.dona(e.de).is_none() => {}
             (Tipo::WmBase, 0) => {
                 let n = e.u();
                 self.wl.pedir(e.de, 3, &[U(n)])?;
@@ -1176,7 +1452,7 @@ impl App {
             Tipo::Janelinhas => self.g.janelinhas = id,
             Tipo::Escalas => self.g.escalas = id,
             Tipo::Cursores => self.g.cursores = id,
-            _ => self.monitores.push(Monitor { id, nome, escala: 1, giro: 0 }),
+            _ => self.monitores.push(Monitor { id, nome, escala: 1, giro: 0, riscos: Riscos::default() }),
         }
         Ok(())
     }
@@ -1209,7 +1485,11 @@ impl App {
         let Some(s) = self.superficies.iter().find(|s| s.id == id) else { return Ok(()) };
         let forma = match (&s.papel, &self.cena) {
             (Papel::Janela, _) if self.janela.sobre_botao(&self.visao) => 4,
-            (Papel::Efeito { .. }, Some(c)) if c.preta || !c.config.cursor => 0,
+            (Papel::Efeito { .. }, Some(c)) => match c.apoio {
+                Some(Apoio::Borrao) => 8, // uma cruz
+                None if !c.preta && c.config.cursor => 1,
+                _ => 0, // o próprio efeito mostra o lugar
+            },
             _ => 1,
         };
         if forma == 0 {
@@ -1235,6 +1515,7 @@ impl App {
             1 => {
                 let (_, id) = (e.u(), e.u());
                 self.mouse_em = 0;
+                (self.caneta, self.apertado) = (None, false);
                 self.janela.mover(None);
                 self.sujar_janela();
                 if let Some(s) = self.superficies.iter_mut().find(|s| s.id == id) {
@@ -1287,7 +1568,9 @@ impl App {
             return;
         }
         s.suja = true;
-        if ponto.replace((x, y)).is_some() && self.controle.fixo {
+        let andou = ponto.replace((x, y)).is_some();
+        self.riscar(Instant::now());
+        if andou && self.controle.fixo {
             self.passos += 1;
             if self.passos > MOVEU {
                 self.passos = 0;
@@ -1299,8 +1582,8 @@ impl App {
 
     fn clique(&mut self, serie: u32, botao: u32, apertou: bool) -> io::Result<()> {
         if !self.mouse_na_janela() {
-            if apertou && self.controle.preta && self.mouse_em != 0 {
-                self.controle.preta = false;
+            if self.mouse_em != 0 {
+                self.clique_no_efeito(botao, apertou);
             }
             return Ok(());
         }
@@ -1321,6 +1604,24 @@ impl App {
         }
         self.sujar_janela();
         Ok(())
+    }
+
+    fn clique_no_efeito(&mut self, botao: u32, apertou: bool) {
+        // O risco vai até o último lugar do ponteiro antes de o botão mudar.
+        self.riscar(Instant::now());
+        if !apertou {
+            self.apertado &= botao != BOTAO_ESQUERDO;
+        } else if self.controle.preta {
+            self.controle.preta = false;
+        } else {
+            match self.controle.apoio {
+                Some(a) if !a.desenha() || botao == BOTAO_DIREITO => self.controle.apoio = None,
+                Some(Apoio::Marcar | Apoio::Quadro) if botao == BOTAO_DO_MEIO => self.limpar(),
+                Some(_) => self.apertado |= botao == BOTAO_ESQUERDO,
+                None => self.onda_em = Some(Instant::now()),
+            }
+        }
+        self.riscar(Instant::now());
     }
 
     fn teclado(&mut self, mut e: Evento) {
@@ -1385,6 +1686,17 @@ key <PGDN> { [ Next ] };
 };
 };
 "#;
+
+/// O retângulo entre onde o arrasto começou e onde está.
+fn trecho(c: &Caneta) -> Ret {
+    let ((ax, ay), (bx, by)) = (c.inicio, c.ultimo);
+    ret(ax.min(bx), ay.min(by), (ax - bx).abs(), (ay - by).abs())
+}
+
+/// Arredonda para cima, para a contagem começar no valor cheio.
+fn segundos_ate(fim: Instant, agora: Instant) -> u64 {
+    fim.saturating_duration_since(agora).as_millis().div_ceil(1000) as u64
+}
 
 /// Pede ao Niri para devolver o foco à janela usada antes.
 fn foco_anterior(soquete: &Path) -> io::Result<()> {

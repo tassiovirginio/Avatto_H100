@@ -2,6 +2,7 @@
 //! O ícone segue o StatusNotifierItem e o menu, o com.canonical.dbusmenu.
 
 use crate::dbus::{qualquer, s, tabela, Barramento, Mensagem, CHAMADA, ERRO, RESPOSTA, SINAL, V};
+use crate::controle::Apoio;
 use crate::APP_ID;
 use std::io;
 use std::os::fd::RawFd;
@@ -24,6 +25,8 @@ const LARANJA: u32 = 0xE66100;
 pub enum Pedido {
     Abrir,
     Preta,
+    Apoio(Apoio),
+    Limpar,
     Tempo,
     Encerrar,
 }
@@ -35,6 +38,10 @@ pub struct Estado {
     pub ligado: bool,
     pub bateria_fraca: bool,
     pub preta: bool,
+    /// Os efeitos de tela marcados e se estão abertos.
+    pub apoios: Vec<(Apoio, bool)>,
+    /// Há riscos ou borrões na tela.
+    pub riscado: bool,
     /// Minutos que faltam, com o tempo correndo.
     pub faltam: Option<u8>,
     /// Minutos escolhidos para a próxima vez.
@@ -66,17 +73,27 @@ impl Estado {
         t
     }
 
-    fn itens(&self) -> [(i32, String, Option<Pedido>); 5] {
-        [
+    fn itens(&self) -> Vec<(i32, String, Option<Pedido>)> {
+        let mut itens = vec![
             (1, "Abrir a janela".into(), Some(Pedido::Abrir)),
             (2, if self.preta { "Sair da tela preta" } else { "Tela preta" }.into(), Some(Pedido::Preta)),
+        ];
+        itens.extend(self.apoios.iter().map(|(a, aberto)| {
+            let texto = if *aberto { format!("Sair: {}", a.nome().to_lowercase()) } else { a.nome().into() };
+            (10 + *a as i32, texto, Some(Pedido::Apoio(*a)))
+        }));
+        if self.riscado {
+            itens.push((6, "Limpar riscos".into(), Some(Pedido::Limpar)));
+        }
+        itens.extend([
             (3, match self.faltam {
                 Some(_) => "Parar o tempo".into(),
                 None => format!("Iniciar o tempo ({} min)", self.minutos),
             }, Some(Pedido::Tempo)),
             (4, String::new(), None),
             (5, "Encerrar".into(), Some(Pedido::Encerrar)),
-        ]
+        ]);
+        itens
     }
 
     /// As características de um item do menu. O número 0 é o menu inteiro.
@@ -169,7 +186,8 @@ impl Estado {
             }
             (INTERFACE_MENU, "GetGroupProperties") => {
                 let pedidos: Vec<_> = c.first()?.itens().iter().filter_map(V::inteiro).collect();
-                let itens = (0..=5).filter(|i| pedidos.is_empty() || pedidos.contains(i))
+                let itens = std::iter::once(0).chain(self.itens().into_iter().map(|i| i.0))
+                    .filter(|i| pedidos.is_empty() || pedidos.contains(i))
                     .filter_map(|i| Some(V::Grupo(vec![V::I(i), self.item(i)?])));
                 so(V::Lista("(ia{sv})".into(), itens.collect()))
             }

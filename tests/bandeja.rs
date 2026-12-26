@@ -1,6 +1,7 @@
 //! O ícone da bandeja e as mensagens do D-Bus, sem precisar de uma barra.
 
 use h100_apresentador::bandeja::{desenho, Estado, Pedido};
+use h100_apresentador::controle::Apoio;
 use h100_apresentador::dbus::{enderecos, qualquer, s, tabela, Mensagem, CHAMADA, V};
 
 fn estado() -> Estado {
@@ -103,9 +104,34 @@ fn menu_tem_os_itens_e_devolve_os_pedidos() {
     assert_eq!(clicar(2, "clicked"), [Pedido::Preta]);
     assert_eq!(clicar(3, "clicked"), [Pedido::Tempo]);
     assert_eq!(clicar(5, "clicked"), [Pedido::Encerrar]);
+    assert_eq!(clicar(12, "clicked"), [], "um efeito de tela desmarcado não está no menu");
     for (id, tipo) in [(5, "hovered"), (4, "clicked"), (0, "clicked"), (99, "clicked")] {
         assert_eq!(clicar(id, tipo), []);
     }
+}
+
+#[test]
+fn menu_tem_os_efeitos_de_tela_marcados() {
+    let mut e = estado();
+    let texto = |e: &Estado, metodo: &str, corpo| {
+        format!("{:?}", e.responder(&chamada("com.canonical.dbusmenu", metodo, corpo)).unwrap().0)
+    };
+    let menu = |e: &Estado| texto(e, "GetLayout", vec![V::I(0), V::I(-1), V::Lista("s".into(), vec![])]);
+    assert!(!menu(&e).contains("Quadro branco") && !menu(&e).contains("Limpar riscos"));
+    e.apoios = vec![(Apoio::Quadro, false), (Apoio::Contagem, true)];
+    e.riscado = true;
+    for t in ["\"Quadro branco\"", "Sair: contagem da pausa", "Limpar riscos"] {
+        assert!(menu(&e).contains(t), "{t}");
+    }
+    let todos = texto(&e, "GetGroupProperties", vec![V::Lista("i".into(), vec![]), V::Lista("s".into(), vec![])]);
+    assert!(todos.contains("Quadro branco") && todos.contains("Encerrar"));
+    let clicar = |id| {
+        let c = vec![V::I(id), s("clicked"), qualquer(V::I(0)), V::U(0)];
+        e.responder(&chamada("com.canonical.dbusmenu", "Event", c)).unwrap().1
+    };
+    assert_eq!(clicar(10 + Apoio::Quadro as i32), [Pedido::Apoio(Apoio::Quadro)]);
+    assert_eq!(clicar(6), [Pedido::Limpar]);
+    assert_eq!(clicar(10 + Apoio::Branca as i32), []);
 }
 
 #[test]

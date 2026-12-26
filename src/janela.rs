@@ -1,10 +1,11 @@
 //! Desenha a janela do aplicativo e diz em que a pessoa clicou.
 
 use crate::config::Config;
-use crate::controle::{EFEITOS, HOLOFOTE, LASER, LUPA};
-use crate::desenho::{efeito, opaca, raio, ret, Fontes, Imagem, Lado, Ret, Tela};
+use crate::controle::{Apoio, ANEL, APOIOS, CAIXA, CORTINA, DESFOQUE, EFEITOS, FAIXA, HOLOFOTE, LUPA, RASTRO, TINTA};
+use crate::desenho::{efeito, onda, opaca, raio, ret, Fontes, Imagem, Lado, Ret, Tela};
 use crate::fonte::Fonte;
 use crate::simulador::Botao;
+use crate::tinta;
 use crate::VERSAO;
 
 const FUNDO: u32 = opaca(0xF6F6F8);
@@ -16,10 +17,23 @@ const DESTAQUE: u32 = opaca(0x1A64C4);
 const CINZA: u32 = opaca(0xE6E6EB);
 const TOPO: f32 = 52.0;
 const CORES: [u32; 6] = [0xFF2020, 0x00D020, 0x2080FF, 0xFFD000, 0xFF40D0, 0xFFFFFF];
+/// O que cada efeito do ponteiro faz, na ordem de `EFEITOS`.
+const EXPLICA: [&str; EFEITOS.len()] = [
+    "Escurece a tela e deixa um círculo aceso.",
+    "Aumenta o que está debaixo do ponteiro.",
+    "Um ponto de luz.",
+    "Escurece a tela e deixa acesa a linha que você está lendo.",
+    "Um ponto de luz com uma cauda que some em menos de 1 segundo.",
+    "Risca enquanto você segura o botão. O traço some depois de 4 segundos.",
+    "Escurece a tela e deixa uma caixa acesa.",
+    "Desfoca tudo em volta do círculo.",
+    "Um anel em volta do ponteiro, sem escurecer. Solta uma onda ao aparecer e ao clicar.",
+    "Cobre o slide do ponteiro para baixo. Desça a mão para revelar.",
+];
 const BOTOES: [(&str, &str); 6] = [
-    ("Cima", "Clique: slide anterior. Segurar: tela preta."),
+    ("Cima", "Clique: slide anterior. Segurar: tela preta, ou sair do efeito de tela aberto."),
     ("Baixo", "Clique: próximo slide. Segurar: iniciar ou sair da apresentação."),
-    ("Círculo", "Clique: botão do mouse. Segurar: mostra o efeito e move o ponteiro com o pulso. Clique duplo: troca o efeito."),
+    ("Círculo", "Clique: botão do mouse. Segurar: mostra o efeito e move o ponteiro com o pulso. Clique duplo: troca entre os efeitos marcados."),
     ("Círculo + cima ou baixo", "Segure o círculo por 1 segundo e aperte: diminui ou aumenta o efeito."),
     ("Lateral", "Clique: mostra os minutos restantes no visor. Segurar: troca de janela."),
     ("Visor", "LO: bateria fraca. AP: pareando. CA: calibrando."),
@@ -40,6 +54,7 @@ pub enum Medida {
     Zoom,
     Velocidade,
     Minutos,
+    Pausa,
 }
 
 impl Medida {
@@ -51,6 +66,7 @@ impl Medida {
             Medida::Zoom => (1.5, 4.0, 0.25),
             Medida::Velocidade => (0.0, 100.0, 5.0),
             Medida::Minutos => (1.0, 199.0, 1.0),
+            Medida::Pausa => (1.0, 60.0, 1.0),
         }
     }
 
@@ -61,6 +77,7 @@ impl Medida {
             Medida::Zoom => c.zoom,
             Medida::Velocidade => c.velocidade as f32,
             Medida::Minutos => c.minutos as f32,
+            Medida::Pausa => c.pausa as f32,
         }
     }
 
@@ -73,6 +90,7 @@ impl Medida {
             Medida::Zoom => c.zoom = v,
             Medida::Velocidade => c.velocidade = v as u8,
             Medida::Minutos => c.minutos = v as u8,
+            Medida::Pausa => c.pausa = v as u8,
         }
     }
 }
@@ -89,7 +107,14 @@ pub enum Acao {
     Barra(Medida),
     Simular,
     Aparelho(Botao),
+    /// Escolhe um efeito do ponteiro.
     Efeito(u8),
+    /// Marca ou desmarca.
+    Marcar(u8),
+    MarcarApoio(Apoio),
+    Apoio(Apoio),
+    Limpar,
+    Contorno,
     Cor(u32),
     Cursor,
     Antiperda,
@@ -109,6 +134,9 @@ pub struct Visao {
     pub simulando: bool,
     pub pode_simular: bool,
     pub preta: bool,
+    pub apoio: Option<Apoio>,
+    /// Há riscos ou borrões na tela.
+    pub riscado: bool,
     pub testando: bool,
     pub alarme: bool,
     pub segundos: u64,
@@ -272,6 +300,7 @@ impl Janela {
         let v = m.ler(&p.v.config);
         let texto = match m {
             Medida::Zoom => format!("{v}x").replace('.', ","),
+            Medida::Pausa => format!("{v} min"),
             _ => format!("{v}%"),
         };
         let meio = r.y + r.h / 2.0;
@@ -292,6 +321,62 @@ impl Janela {
         let x = if ligada { c.x + 25.0 } else { c.x + 3.0 };
         p.t.caixa(ret(x, c.y + 3.0, 20.0, 20.0), 10.0, CARTAO);
         self.area(p, c, acao);
+    }
+
+    fn quadradinho(&self, p: &mut Pagina, r: Ret, marcado: bool, acao: Acao) {
+        p.t.caixa(r, 6.0, self.tom(r, acao, if marcado { DESTAQUE } else { CARTAO }));
+        if marcado {
+            let (x, y) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+            p.t.traco((x - 5.0, y + 0.5), (x - 1.5, y + 4.0), 2.4, CARTAO);
+            p.t.traco((x - 1.5, y + 4.0), (x + 5.0, y - 4.0), 2.4, CARTAO);
+        } else {
+            p.t.borda(r, 6.0, 1.5, opaca(0x8A8A95));
+        }
+    }
+
+    /// Os efeitos do ponteiro em duas colunas: o quadradinho marca, o nome escolhe.
+    fn lista_do_ponteiro(&mut self, p: &mut Pagina) {
+        let c = &p.v.config;
+        let w = (p.w - 8.0) / 2.0;
+        for (i, nome) in EFEITOS.into_iter().enumerate() {
+            let e = i as u8;
+            let (marcado, atual) = (c.efeitos >> e & 1 == 1, c.escolhido() == Some(e));
+            let r = ret(p.x + (i % 2) as f32 * (w + 8.0), p.y, w, 40.0);
+            let nome_em = ret(r.x + 42.0, r.y, w - 42.0, r.h);
+            p.t.caixa(r, 10.0, if atual { opaca(0xE3EDFB) } else { CARTAO });
+            p.t.borda(r, 10.0, if atual { 2.0 } else { 1.0 }, if atual { DESTAQUE } else { BORDA });
+            let q = ret(r.x + 12.0, r.y + 9.0, 22.0, 22.0);
+            self.quadradinho(p, q, marcado, Acao::Marcar(e));
+            self.area(p, ret(r.x, r.y, 42.0, r.h), Acao::Marcar(e));
+            let cor = if marcado { TEXTO } else { APAGADO };
+            let f = if atual { &mut p.f.forte } else { &mut p.f.normal };
+            p.t.texto(f, nome, nome_em.x + 2.0, r.y + 25.0, 14.0, cor, Lado::Esquerda);
+            self.area(p, nome_em, Acao::Efeito(e));
+            if i % 2 == 1 || i + 1 == EFEITOS.len() {
+                p.y += 46.0;
+            }
+        }
+    }
+
+    fn marcavel(&mut self, p: &mut Pagina, titulo: &str, texto: &str, marcado: bool, acao: Acao) {
+        let r = self.linha(p, titulo, texto, 34.0);
+        let q = ret(r.x + 12.0, r.y + r.h / 2.0 - 11.0, 22.0, 22.0);
+        self.quadradinho(p, q, marcado, acao);
+        self.area(p, ret(p.x, r.y, p.w, r.h), acao);
+    }
+
+    fn cores(&mut self, p: &mut Pagina) {
+        let atual = p.v.config.cor;
+        let r = self.linha(p, "Cor", "Laser, tinta, anel, marca-texto e quadro", 36.0 * CORES.len() as f32);
+        for (i, cor) in CORES.into_iter().enumerate() {
+            let b = ret(r.x + 36.0 * i as f32 + 6.0, r.y + r.h / 2.0 - 14.0, 28.0, 28.0);
+            p.t.caixa(b.menor(3.0), 11.0, opaca(cor));
+            p.t.borda(b.menor(3.0), 11.0, 1.0, APAGADO);
+            if cor == atual {
+                p.t.borda(b.menor(-1.0), 15.0, 2.5, TEXTO);
+            }
+            self.area(p, b, Acao::Cor(cor));
+        }
     }
 
     fn barra_do_topo(&mut self, p: &mut Pagina, w: f32) {
@@ -347,9 +432,10 @@ impl Janela {
             ("Sair (Esc)", tecla(Tecla::Sair), false),
             (preta, Acao::Preta, v.preta),
         ]);
-        let teste = match v.testando {
-            true => "Mostrando...".to_string(),
-            false => format!("Testar {} por 5 segundos", EFEITOS[v.config.efeito as usize].to_lowercase()),
+        let teste = match (v.testando, v.config.escolhido()) {
+            (true, _) => "Mostrando...".to_string(),
+            (_, Some(e)) => format!("Testar {} por 5 segundos", EFEITOS[e as usize].to_lowercase()),
+            _ => "Nenhum efeito do ponteiro marcado".into(),
         };
         self.botoes(p, 38.0, &[(&teste, Acao::Testar, false)]);
 
@@ -392,33 +478,59 @@ impl Janela {
                 ("Segurar cima", b(Botao::TelaPreta), false),
             ]);
         }
+
+        let marcados: Vec<_> = APOIOS.into_iter().filter(|a| v.config.apoios & a.bit() != 0).collect();
+        if marcados.is_empty() && !v.riscado {
+            return;
+        }
+        self.titulo(p, "Efeitos de tela", "Para sair: botão direito do mouse ou segurar o botão de cima do passador.");
+        let mut itens: Vec<_> =
+            marcados.iter().map(|a| (a.nome(), Acao::Apoio(*a), v.apoio == Some(*a))).collect();
+        if v.riscado {
+            itens.push(("Limpar riscos", Acao::Limpar, false));
+        }
+        for linha in itens.chunks(2) {
+            self.botoes(p, 38.0, linha);
+        }
     }
 
     fn efeitos(&mut self, p: &mut Pagina) {
         let c = &p.v.config;
         let r = ret(p.x, p.y, p.w, 190.0);
         previa(p.t, r, c);
-        p.y += 204.0;
-        let itens: Vec<_> =
-            EFEITOS.iter().zip(0..).map(|(n, i)| (*n, Acao::Efeito(i), c.efeito == i)).collect();
-        self.botoes(p, 38.0, &itens);
-        self.barra(p, "Tamanho", Medida::Tamanho, "");
-        match c.efeito {
-            HOLOFOTE => self.barra(p, "Escurecer em volta", Medida::Escuridao, ""),
-            LUPA => self.barra(p, "Aproximação", Medida::Zoom, ""),
-            _ => {
-                let r = self.linha(p, "Cor do laser", "", 36.0 * CORES.len() as f32);
-                for (i, cor) in CORES.into_iter().enumerate() {
-                    let b = ret(r.x + 36.0 * i as f32 + 6.0, r.y + r.h / 2.0 - 14.0, 28.0, 28.0);
-                    p.t.caixa(b.menor(3.0), 11.0, opaca(cor));
-                    p.t.borda(b.menor(3.0), 11.0, 1.0, APAGADO);
-                    if cor == c.cor {
-                        p.t.borda(b.menor(-1.0), 15.0, 2.5, TEXTO);
-                    }
-                    self.area(p, b, Acao::Cor(cor));
-                }
-            }
+        p.y += 198.0;
+        let escolhido = c.escolhido();
+        let explica = escolhido.map_or("Marque ao menos um efeito para usar o botão do círculo.", |e| EXPLICA[e as usize]);
+        self.titulo(p, "Efeitos do ponteiro", "Os marcados entram no clique duplo do círculo. Clique no nome para escolher e ajustar.");
+        self.lista_do_ponteiro(p);
+        self.titulo(p, escolhido.map_or("Nenhum marcado", |e| EFEITOS[e as usize]), explica);
+        if escolhido.is_some_and(|e| e != CORTINA) {
+            self.barra(p, "Tamanho", Medida::Tamanho, "");
         }
+        match escolhido {
+            Some(HOLOFOTE | FAIXA | CAIXA) => self.barra(p, "Escurecer em volta", Medida::Escuridao, ""),
+            Some(LUPA) => self.barra(p, "Aproximação", Medida::Zoom, ""),
+            _ => {}
+        }
+        if escolhido == Some(CAIXA) {
+            self.chave(p, "Contorno da caixa", "", c.contorno, Acao::Contorno);
+        }
+        self.titulo(p, "Efeitos de tela", "Os marcados aparecem na aba Apresentar, no ícone da barra e nos atalhos.");
+        for a in APOIOS {
+            let texto = match a {
+                Apoio::Marcar => "Grifa por cima do slide e fica até limpar",
+                Apoio::Quadro => "Uma folha com grade leve para riscar",
+                Apoio::Branca => "Como a tela preta, só que clara",
+                Apoio::Contagem => "Um relógio grande para o intervalo",
+                Apoio::Borrao => "Arraste para esconder um trecho da tela",
+            };
+            self.marcavel(p, a.nome(), texto, c.apoios & a.bit() != 0, Acao::MarcarApoio(a));
+        }
+        if c.apoios & Apoio::Contagem.bit() != 0 {
+            self.barra(p, "Duração da pausa", Medida::Pausa, "");
+        }
+        self.titulo(p, "Para todos", "");
+        self.cores(p);
         self.chave(p, "Mostrar a seta do mouse", "Durante o efeito", c.cursor, Acao::Cursor);
     }
 
@@ -538,11 +650,32 @@ fn previa(t: &mut Tela, r: Ret, c: &Config) {
     for (i, a) in [0.25, 0.42, 0.33, 0.58].into_iter().enumerate() {
         bloco([0x62A0EA, 0x3584E4, 0x1C71D8, 0x1A5FB4][i], 0.58 + i as f32 * 0.09, 0.84 - a, 0.065, a);
     }
-    let mut pronta = foto.clone();
-    let mut s = Tela::nova(&mut pronta.pontos, w, h, e);
     let escala = r.h / 620.0;
-    let centro = Some((r.w * 0.70, r.h * 0.5));
-    efeito(&mut s, c, c.efeito.min(LASER), centro, raio(c.tamanho) * escala, Some(&foto), escala);
+    let (x, y) = (r.w * 0.70, r.h * 0.5);
+    let tamanho = raio(c.tamanho) * escala;
+    let mut camada = vec![0; w * h];
+    let mut s = Tela::nova(&mut camada, w, h, e);
+    if let Some(qual) = c.escolhido() {
+        if qual == TINTA || qual == RASTRO {
+            // Uma curva que termina no ponteiro.
+            let em = |i: f32| (x - 110.0 + 5.5 * i, y - 34.0 * (i * 0.16).sin() * (1.0 - i / 20.0));
+            let g = tinta::grossura(qual, c.tamanho) * escala.max(0.5);
+            for i in 0..20 {
+                let idade = if qual == RASTRO { 0.7 } else { 3.2 } * (1.0 - i as f32 / 20.0);
+                s.risco(&tinta::viva(qual, em(i as f32), em(i as f32 + 1.0), idade, g, c.cor));
+            }
+        }
+        if qual == DESFOQUE {
+            efeito(&mut s, c, qual, Some((x, y)), tamanho, Some(&foto.desfocada()), escala);
+        } else {
+            efeito(&mut s, c, qual, Some((x, y)), tamanho, Some(&foto), escala);
+        }
+        if qual == ANEL {
+            onda(&mut s, c.cor, (x, y), tamanho, 0.55);
+        }
+    }
+    s.imagem_por_baixo(&foto);
+    let pronta = Imagem { w, h, pontos: camada };
     t.colar(&pronta, r);
     t.borda(r, 0.0, 1.0, BORDA);
 }

@@ -10,9 +10,11 @@ pub mod desenho;
 pub mod fonte;
 pub mod instalar;
 pub mod janela;
+pub mod palco;
 pub mod protocolo;
 pub mod simulador;
 pub mod sistema;
+pub mod tinta;
 pub mod usb;
 pub mod wayland;
 
