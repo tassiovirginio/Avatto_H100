@@ -1,0 +1,102 @@
+# Apresentador H100
+
+Aplicativo para usar o passador de slides H100 no Linux com **Wayland e Niri**.
+Não é oficial e não tem vínculo com o fabricante.
+
+Escrito em Rust. É um arquivo só: não precisa instalar biblioteca nem outro programa.
+
+![Janela do aplicativo, com os botões de slides e o tempo](telas/aba-apresentar.png)
+
+| Holofote | Lupa |
+|---|---|
+| ![Holofote sobre um slide](telas/holofote.png) | ![Lupa sobre um slide](telas/lupa.png) |
+
+## Instalar
+
+1. Baixe o pacote em [Releases](https://github.com/tassiovirginio/Avatto_H100/releases/latest),
+   extraia e abra um terminal na pasta.
+2. Rode `./h100-apresentador --instalar`. A senha é só para liberar o receptor USB.
+3. Reconecte o receptor e abra "Apresentador H100" pelo menu.
+
+Se a versão 0.1, em Python, estiver instalada, esta toma o lugar dela e mantém suas preferências.
+
+Para remover: `~/.local/bin/h100-apresentador --remover`.
+
+Quer experimentar antes? `./h100-apresentador --simular` abre tudo sem instalar.
+
+Sem o aparelho por perto? Clique em **Simular** para experimentar tudo.
+
+## Botões do H100
+
+| Botão | Clique | Segurar |
+|---|---|---|
+| Cima | slide anterior | tela preta |
+| Baixo | próximo slide | iniciar ou sair da apresentação |
+| Círculo | clique do mouse; duplo troca o efeito | mostra o efeito e move o ponteiro |
+| Círculo + cima / baixo | | diminui / aumenta o efeito |
+| Lateral | minutos restantes no visor | troca de janela |
+
+Passar slides funciona mesmo com o aplicativo fechado: o receptor age como um teclado.
+
+## Atalhos no Niri (opcional)
+
+No `~/.config/niri/config.kdl`, dentro de `binds`:
+
+```
+Mod+F9  { spawn "h100-apresentador" "--fazer" "preta"; }
+Mod+F10 { spawn "h100-apresentador" "--fazer" "tempo"; }
+```
+
+Funções: `proximo`, `anterior`, `iniciar`, `sair`, `preta`, `tempo`, `testar`, `encerrar`.
+Se o comando não for achado, use o caminho completo `~/.local/bin/h100-apresentador`.
+
+Para abrir junto com o Niri, ligue "Abrir junto com o computador" na aba Aparelho ou use
+`spawn-at-startup "h100-apresentador" "--fundo"`. Escolha só uma das duas.
+
+## Limitações
+
+- **Nunca foi testado com um H100 real.** As mensagens vêm da leitura do programa oficial.
+- A lupa aumenta uma foto da tela tirada ao abrir: um vídeo fica parado dentro dela.
+- Enquanto um efeito aparece, os cliques não chegam aos slides.
+- Não funciona no GNOME, que não permite desenhar por cima das janelas desse jeito.
+  Sway, Hyprland e KDE aceitam o mesmo recurso, mas não foram testados.
+- "Bright Gray" não aparece no manual nem no registro do aparelho; parece ser a cor. Para
+  confirmar que é o mesmo modelo, rode `lsusb` e procure `0c45:8101`.
+- O pacote é para Linux de 64 bits comum (x86_64). Para ARM, compile no próprio computador.
+- O bipe do fim do tempo usa `pw-play`, `paplay` ou `aplay`, se houver um. Sem eles, só não há som.
+
+## Se algo não funcionar
+
+- "Sem permissão para usar o receptor": rode `h100-apresentador --instalar` e reconecte o receptor.
+- Para ver os erros: encerre e rode `h100-apresentador` no terminal.
+
+## E o Projecteur?
+
+Ele também reconhece este receptor, e confirma o código `0c45:8101` e as teclas PageUp e
+PageDown. A versão atual pede KDE Plasma 6.7 e trata o H100 como mouse e teclado comuns: não usa
+visor, vibração nem aviso de bateria.
+
+## Compilar
+
+Só precisa do Rust. Não há dependências, então nada é baixado:
+
+```
+RUSTFLAGS="-C target-feature=+crt-static" cargo build --release
+```
+
+O programa fica em `target/release/h100-apresentador`.
+
+## Testes
+
+- `cargo test --release`: protocolo, regras, desenho e instalação, sem tela.
+- `python3 testes/test_tela.py`: abre um Niri isolado. Só este teste precisa de gnome-shell,
+  niri, grim e GTK 4 para Python.
+
+As letras são da família Noto Sans, licença em `dados/LICENCA-LETRAS.txt`.
+
+## Fontes
+
+- Manual: https://spotlight.oss-cn-shenzhen.aliyuncs.com/Presenter/H100/Normal/help_H100_en.pdf
+- Registro FCC 2AIWX-H100: https://fccid.io/2AIWX-H100/User-Manual/User-Manual-4015861
+- Projecteur: https://github.com/gbin/Projecteur
+- Detalhes das mensagens: `PROTOCOLO.md`

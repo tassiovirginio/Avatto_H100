@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Apresentador H100
+Comment=Holofote, lupa, laser e tempo para o passador de slides H100
+Exec=@PROGRAMA@
+Icon=io.h100.Apresentador
+Categories=Office;Presentation;
+Keywords=slides;apresentação;passador;laser;holofote;
+StartupNotify=true

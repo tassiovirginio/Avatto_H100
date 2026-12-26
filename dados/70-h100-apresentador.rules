@@ -1,0 +1,2 @@
+# Deixa a pessoa que está usando o computador conversar com o receptor do H100.
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="0c45", ATTRS{idProduct}=="8101", TAG+="uaccess"
