@@ -2,7 +2,7 @@
 
 O Niri roda numa janela de um GNOME sem monitor. Nada toca na sessão de quem roda:
 pastas, barramentos e tela são próprios.
-H100_FOTOS=/pasta guarda capturas. H100_APP=/caminho testa outro executável.
+H100_FOTOS=/pasta guarda capturas. H100_APP=/caminho testa outro executável, inclusive o AppImage.
 O aplicativo roda sem nenhum programa do sistema no PATH: tem de bastar sozinho.
 """
 
@@ -108,11 +108,23 @@ class Tela(unittest.TestCase):
     def abrir_app(cls, *opcoes):
         return cls.abrir(APP, *opcoes, amb={
             k: cls.amb[k] for k in ("HOME", "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME",
-                                    "WAYLAND_DISPLAY", "NIRI_SOCKET")})
+                                    "WAYLAND_DISPLAY", "NIRI_SOCKET")} | cls.fuse())
+
+    @classmethod
+    def fuse(cls):
+        """O AppImage precisa de um único programa do sistema, para se abrir."""
+        if not APP.endswith(".AppImage"):
+            return {}
+        pasta = os.path.join(cls.casa, "fuse")
+        if not os.path.exists(pasta):
+            os.mkdir(pasta)
+            os.symlink(shutil.which("fusermount3"), os.path.join(pasta, "fusermount3"))
+        return {"PATH": pasta}
 
     @classmethod
     def abrir(cls, *cmd, amb=None):
-        with open(os.path.join(cls.casa, os.path.basename(cmd[0]) + ".log"), "a") as log:
+        with open(os.path.join(cls.casa, 
+                               "h100-apresentador" if cmd[0] == APP else os.path.basename(cmd[0])) + ".log", "a") as log:
             p = subprocess.Popen(cmd, env=amb or cls.amb, stdout=log, stderr=log,
                                  start_new_session=True)
         cls.procs.append(p)
@@ -783,6 +795,16 @@ class Tela(unittest.TestCase):
         pontos = [(x, y) for x in range(360, 920, 7) for y in range(60, 720, 7)]
         for a, b in ((0, 1), (1, 2)):
             self.assertGreater(sum(fotos[a](*p) != fotos[b](*p) for p in pontos), 300)
+        # O atalho tem de apontar para um arquivo que continue existindo, também no AppImage.
+        atalho = os.path.join(self.amb["XDG_CONFIG_HOME"], "autostart", NOSSO + ".desktop")
+        self.ponteiro(882, 279)
+        self.botao()
+        self.ate(lambda: os.path.exists(atalho), "atalho de abrir junto")
+        with open(atalho, encoding="utf-8") as f:
+            self.assertIn(f'Exec="{os.path.realpath(APP)}" --fundo\n', f.read())
+        self.foto("abrir-junto")
+        self.botao()
+        self.ate(lambda: not os.path.exists(atalho), "atalho sair")
 
     def test_9_tela_ampliada_e_janela_estreita(self):
         """Escala de 150%, comum em notebook, e a janela em meia tela."""

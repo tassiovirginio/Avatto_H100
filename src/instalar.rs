@@ -2,6 +2,7 @@
 
 use crate::config::{pasta_base, pasta_xdg};
 use crate::APP_ID;
+use std::ffi::OsString;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -36,11 +37,22 @@ pub fn autostart() -> PathBuf {
     pasta_base().join(format!("autostart/{APP_ID}.desktop"))
 }
 
+/// O AppImage de onde este programa abriu. A pasta em que ele roda some ao fechar, por isso o
+/// atalho precisa do arquivo. As variáveis só valem se forem nossas: podem vir de outro AppImage.
+fn appimage_de(eu: &Path, pasta: Option<OsString>, arquivo: Option<OsString>) -> Option<PathBuf> {
+    let pasta = PathBuf::from(pasta?);
+    (pasta.is_absolute() && eu.starts_with(pasta)).then_some(PathBuf::from(arquivo?))
+}
+
+pub fn appimage() -> Option<PathBuf> {
+    appimage_de(&env::current_exe().ok()?, env::var_os("APPDIR"), env::var_os("APPIMAGE"))
+}
+
 pub fn mudar_autostart(ligar: bool) -> io::Result<()> {
     if !ligar {
         return apagar(&autostart());
     }
-    let programa = env::current_exe()?;
+    let programa = appimage().map_or_else(env::current_exe, Ok)?;
     gravar(&autostart(), &format!(
         "[Desktop Entry]\nType=Application\nName=Apresentador H100\nExec=\"{}\" --fundo\nIcon={APP_ID}\n",
         programa.display()
@@ -78,6 +90,25 @@ fn como_administrador(comando: &str, entrada: &str) -> io::Result<()> {
     if p.wait()?.success() { Ok(()) } else { Err(io::Error::other("o comando com senha falhou")) }
 }
 
+fn permitir_receptor() -> io::Result<()> {
+    if fs::read_to_string(ONDE_REGRA).ok().as_deref() == Some(REGRA) {
+        return Ok(());
+    }
+    println!("Agora a permissão do receptor USB. O sistema vai pedir sua senha.");
+    let comando = format!(
+        "cat > {ONDE_REGRA} && chmod 644 {ONDE_REGRA} && udevadm control --reload && \
+         udevadm trigger --subsystem-match=hidraw"
+    );
+    como_administrador(&comando, REGRA)
+}
+
+/// Para usar sem instalar, como no AppImage.
+pub fn liberar() -> io::Result<()> {
+    permitir_receptor()?;
+    println!("Receptor liberado. Reconecte-o à porta USB.");
+    Ok(())
+}
+
 pub fn instalar(com_senha: bool) -> io::Result<()> {
     let l = lugares()?;
     encerrar_antiga(&l.antiga);
@@ -95,13 +126,8 @@ pub fn instalar(com_senha: bool) -> io::Result<()> {
     gravar(&l.icone, ICONE)?;
     gravar(&l.atalho, &ATALHO.replace("@PROGRAMA@", &format!("\"{}\"", l.programa.display())))?;
     println!("Programa instalado em {}", l.programa.display());
-    if com_senha && fs::read_to_string(ONDE_REGRA).ok().as_deref() != Some(REGRA) {
-        println!("Agora a permissão do receptor USB. O sistema vai pedir sua senha.");
-        let comando = format!(
-            "cat > {ONDE_REGRA} && chmod 644 {ONDE_REGRA} && udevadm control --reload && \
-             udevadm trigger --subsystem-match=hidraw"
-        );
-        como_administrador(&comando, REGRA)?;
+    if com_senha {
+        permitir_receptor()?;
     }
     println!("Pronto. Reconecte o receptor USB e abra \"Apresentador H100\" pelo menu.");
     Ok(())
@@ -117,4 +143,22 @@ pub fn remover(com_senha: bool) -> io::Result<()> {
     }
     println!("Removido. Suas preferências ficaram em ~/.config/h100-apresentador.");
     Ok(())
+}
+
+#[cfg(test)]
+mod testes {
+    use super::*;
+
+    #[test]
+    fn so_reconhece_o_proprio_appimage() {
+        let v = |t: &str| Some(OsString::from(t));
+        let eu = Path::new("/tmp/.mount_h100ab/usr/bin/h100-apresentador");
+        let arquivo = v("/casa/h100.AppImage");
+        assert_eq!(appimage_de(eu, v("/tmp/.mount_h100ab"), arquivo.clone()), Some("/casa/h100.AppImage".into()));
+        // Aberto por um terminal que também é AppImage: as variáveis são dele.
+        assert_eq!(appimage_de(eu, v("/tmp/.mount_h100"), arquivo.clone()), None);
+        assert_eq!(appimage_de(eu, v(""), arquivo.clone()), None);
+        assert_eq!(appimage_de(eu, None, arquivo), None);
+        assert_eq!(appimage_de(eu, v("/tmp/.mount_h100ab"), None), None);
+    }
 }

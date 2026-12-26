@@ -12,8 +12,9 @@ Apresentador H100
                       proximo, anterior, iniciar, sair, preta, tempo, testar, encerrar,
                       marcar, quadro, branca, contagem, borrao, limpar
   --instalar          instala na sua pasta pessoal e libera o receptor USB (pede senha)
+  --liberar           só libera o receptor USB, sem instalar (pede senha)
   --remover           desfaz a instalação
-  --sem-senha         com as duas opções acima: não mexe na permissão do receptor
+  --sem-senha         com --instalar ou --remover: não mexe na permissão do receptor
   --version           mostra a versão";
 
 fn main() -> ExitCode {
@@ -35,6 +36,8 @@ fn main() -> ExitCode {
         } else {
             instalar::remover(!tem("--sem-senha"))
         }
+    } else if tem("--liberar") {
+        instalar::liberar()
     } else {
         match Pedido::ler(&args) {
             Some(p) => app::rodar(p),

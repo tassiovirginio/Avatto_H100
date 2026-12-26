@@ -20,6 +20,22 @@ Se a versão 0.1, em Python, estiver instalada, esta toma o lugar dela e mantém
 
 Para remover: `~/.local/bin/h100-apresentador --remover`.
 
+### Sem instalar, com o AppImage
+
+1. Baixe o arquivo `.AppImage` em Releases e deixe-o em uma pasta fixa.
+2. Rode uma vez, no terminal, para poder abrir o arquivo e liberar o receptor USB:
+
+   ```
+   chmod +x h100-apresentador-*.AppImage
+   ./h100-apresentador-*.AppImage --liberar
+   ```
+3. Reconecte o receptor e abra o arquivo com dois cliques.
+
+Ele aceita as mesmas opções do programa, inclusive `--instalar`. Se mudar o arquivo de lugar,
+desligue e ligue de novo "Abrir junto com o computador".
+
+Se aparecer um erro sobre FUSE, instale o pacote `fuse3` ou use `--appimage-extract-and-run`.
+
 Quer experimentar antes? `./h100-apresentador --simular` abre tudo sem instalar.
 
 Sem o aparelho por perto? Clique em **Simular** para experimentar tudo.
@@ -139,9 +155,19 @@ RUSTFLAGS="-C target-feature=+crt-static" cargo build --release
 
 O programa fica em `target/release/h100-apresentador`.
 
+## Gerar o AppImage
+
+`empacotar/appimage.sh` baixa a parte que abre o AppImage, do projeto oficial, confere se é a
+esperada e monta o arquivo. Precisa do `mksquashfs` (pacote `squashfs-tools`) e do `curl`.
+
+```
+empacotar/appimage.sh target/release/h100-apresentador
+```
+
 ## Testes
 
 - `cargo test --release`: protocolo, regras, desenho, ícone e instalação, sem tela.
+- `H100_APPIMAGE=/caminho/do.AppImage cargo test --release --test appimage`: confere o AppImage.
 - `python3 testes/test_tela.py`: abre um Niri isolado. Só este teste precisa de gnome-shell,
   niri, grim e GTK 4 para Python. Com a Waybar instalada, testa também o ícone nela.
 

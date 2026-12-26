@@ -1,6 +1,6 @@
 [package]
 name = "h100-apresentador"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2021"
 description = "Holofote, lupa, laser e tempo para o passador de slides H100"
 publish = false

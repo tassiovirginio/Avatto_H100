@@ -652,7 +652,10 @@ impl App {
                 None => "Nenhum efeito do ponteiro marcado".into(),
             })
         } else if self.erro_usb {
-            ("Sem permissão para usar o receptor", "Rode h100-apresentador --instalar e reconecte o receptor".into())
+            ("Sem permissão para usar o receptor", match instalar::appimage() {
+                Some(_) => "No terminal, rode este AppImage com --liberar e reconecte o receptor",
+                None => "Rode h100-apresentador --instalar e reconecte o receptor",
+            }.into())
         } else if c.receptor {
             ("Passador desligado", "Ligue a chave na lateral do aparelho".into())
         } else {
